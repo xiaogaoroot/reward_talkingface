@@ -1,0 +1,41 @@
+# Python/cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments
+.env
+.venv/
+venv/
+env/
+
+# Training/evaluation artifacts
+outputs/
+*.log
+*.pid
+
+# Downloaded evaluation models and weights
+eval_models/
+*.pt
+*.pth
+*.ckpt
+*.model
+*.safetensors
+
+# Generated media and large arrays
+*.mp4
+*.mov
+*.avi
+*.wav
+*.npy
+*.npz
+
+# Editor/OS
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,378 @@
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from typing import Callable, Dict, List, Optional, Union
+
+import numpy as np
+import torch
+from diffusers.utils import BaseOutput
+from einops import rearrange, repeat
+
+HALLO2_ROOT = Path(__file__).resolve().parents[2] / "hallo2"
+if str(HALLO2_ROOT) not in sys.path:
+    sys.path.insert(0, str(HALLO2_ROOT))
+
+from hallo.animate.face_animate import FaceAnimatePipeline
+from hallo.models.mutual_self_attention import ReferenceAttentionControl
+
+
+@dataclass
+class RewardGuidanceConfig:
+    scale: float = 0.01
+    start_t: int = 200
+    end_t: int = 1
+    every_n: int = 1
+    max_delta_rms: float = 0.03
+    log_score_after: bool = True
+
+
+@dataclass
+class RewardGuidedFaceAnimatePipelineOutput(BaseOutput):
+    videos: Union[torch.Tensor, np.ndarray]
+    latents: Optional[torch.Tensor] = None
+    reward_guidance: Optional[List[Dict[str, float]]] = None
+
+
+class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
+    def _reward_timestep(self, timesteps: torch.Tensor, index: int) -> torch.Tensor:
+        if index + 1 < len(timesteps):
+            return timesteps[index + 1]
+        return torch.ones_like(timesteps[index])
+
+    @staticmethod
+    def _should_apply_reward_guidance(
+        timestep: torch.Tensor,
+        denoise_index: int,
+        config: RewardGuidanceConfig,
+    ) -> bool:
+        timestep_value = int(timestep.detach().cpu().item())
+        if config.scale == 0 or config.every_n <= 0:
+            return False
+        if timestep_value < int(config.end_t) or timestep_value > int(config.start_t):
+            return False
+        return denoise_index % int(config.every_n) == 0
+
+    @staticmethod
+    def _rms(x: torch.Tensor) -> torch.Tensor:
+        return x.float().pow(2).mean(dim=tuple(range(1, x.ndim)), keepdim=True).sqrt()
+
+    def _apply_reward_guidance(
+        self,
+        *,
+        latents: torch.Tensor,
+        reward_model,
+        reward_timestep: torch.Tensor,
+        reward_config: RewardGuidanceConfig,
+        do_classifier_free_guidance: bool,
+        face_emb: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        mask_cond_fea: torch.Tensor,
+        audio_embedding: torch.Tensor,
+        pixel_values_full_mask,
+        pixel_values_face_mask,
+        pixel_values_lip_mask,
+        motion_scale,
+    ):
+        latents_for_grad = latents.detach().requires_grad_(True)
+
+        if do_classifier_free_guidance:
+            encoder_hidden_states = encoder_hidden_states.chunk(2, dim=0)[1]
+            mask_cond_fea = mask_cond_fea.chunk(2, dim=0)[1]
+            audio_embedding = audio_embedding.chunk(2, dim=0)[1]
+            pixel_values_full_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_full_mask]
+            pixel_values_face_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_face_mask]
+            pixel_values_lip_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_lip_mask]
+
+        reward_timesteps = reward_timestep.expand(latents_for_grad.shape[0]).to(
+            device=latents_for_grad.device, dtype=torch.long
+        )
+
+        score = reward_model.score_from_prepared_condition(
+            noisy_latents=latents_for_grad,
+            timesteps=reward_timesteps,
+            face_emb=face_emb,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            audio_embedding=audio_embedding,
+            full_mask=pixel_values_full_mask,
+            face_mask=pixel_values_face_mask,
+            lip_mask=pixel_values_lip_mask,
+            motion_scale=motion_scale,
+            enable_grad=True,
+        )
+        grad = torch.autograd.grad(score.sum(), latents_for_grad, retain_graph=False)[0]
+
+        grad_rms = self._rms(grad).clamp_min(1.0e-8)
+        delta = float(reward_config.scale) * grad / grad_rms.to(dtype=grad.dtype)
+        delta_rms = self._rms(delta).clamp_min(1.0e-8)
+        if float(reward_config.max_delta_rms) > 0:
+            clip = torch.clamp(
+                float(reward_config.max_delta_rms) / delta_rms,
+                max=1.0,
+            ).to(dtype=delta.dtype)
+            delta = delta * clip
+            delta_rms = self._rms(delta)
+
+        guided_latents = (latents_for_grad + delta).detach()
+        log = {
+            "timestep": float(reward_timestep.detach().cpu().item()),
+            "score_before": float(score.detach().mean().cpu()),
+            "grad_rms": float(grad_rms.detach().mean().cpu()),
+            "delta_rms": float(delta_rms.detach().mean().cpu()),
+        }
+
+        if bool(reward_config.log_score_after):
+            with torch.no_grad():
+                after_score = reward_model.score_from_prepared_condition(
+                    noisy_latents=guided_latents,
+                    timesteps=reward_timesteps,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    full_mask=pixel_values_full_mask,
+                    face_mask=pixel_values_face_mask,
+                    lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    enable_grad=False,
+                )
+                log["score_after"] = float(after_score.detach().mean().cpu())
+
+        return guided_latents, log
+
+    def __call__(
+        self,
+        ref_image,
+        face_emb,
+        audio_tensor,
+        face_mask,
+        pixel_values_full_mask,
+        pixel_values_face_mask,
+        pixel_values_lip_mask,
+        width,
+        height,
+        video_length,
+        num_inference_steps,
+        guidance_scale,
+        num_images_per_prompt=1,
+        eta: float = 0.0,
+        motion_scale: Optional[List[torch.Tensor]] = None,
+        generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
+        output_type: Optional[str] = "tensor",
+        return_dict: bool = True,
+        callback: Optional[Callable[[int, int, torch.FloatTensor], None]] = None,
+        callback_steps: Optional[int] = 1,
+        reward_model=None,
+        reward_guidance_config: Optional[RewardGuidanceConfig] = None,
+        **kwargs,
+    ):
+        height = height or self.unet.config.sample_size * self.vae_scale_factor
+        width = width or self.unet.config.sample_size * self.vae_scale_factor
+
+        device = self._execution_device
+        do_classifier_free_guidance = guidance_scale > 1.0
+        reward_guidance_config = reward_guidance_config or RewardGuidanceConfig()
+        use_reward_guidance = (
+            reward_model is not None and float(reward_guidance_config.scale) != 0
+        )
+        reward_logs: List[Dict[str, float]] = []
+
+        self.scheduler.set_timesteps(num_inference_steps, device=device)
+        timesteps = self.scheduler.timesteps
+        batch_size = 1
+
+        with torch.no_grad():
+            clip_image_embeds = face_emb.to(self.image_proj.device, self.image_proj.dtype)
+            cond_encoder_hidden_states = self.image_proj(clip_image_embeds)
+            uncond_encoder_hidden_states = self.image_proj(torch.zeros_like(clip_image_embeds))
+            encoder_hidden_states = (
+                torch.cat([uncond_encoder_hidden_states, cond_encoder_hidden_states], dim=0)
+                if do_classifier_free_guidance
+                else cond_encoder_hidden_states
+            )
+
+            reference_control_writer = ReferenceAttentionControl(
+                self.reference_unet,
+                do_classifier_free_guidance=do_classifier_free_guidance,
+                mode="write",
+                batch_size=batch_size,
+                fusion_blocks="full",
+            )
+            reference_control_reader = ReferenceAttentionControl(
+                self.denoising_unet,
+                do_classifier_free_guidance=do_classifier_free_guidance,
+                mode="read",
+                batch_size=batch_size,
+                fusion_blocks="full",
+            )
+
+            num_channels_latents = self.denoising_unet.in_channels
+            latents = self.prepare_latents(
+                batch_size * num_images_per_prompt,
+                num_channels_latents,
+                width,
+                height,
+                video_length,
+                clip_image_embeds.dtype,
+                device,
+                generator,
+            )
+            extra_step_kwargs = self.prepare_extra_step_kwargs(generator, eta)
+
+            ref_image_tensor = rearrange(ref_image, "b f c h w -> (b f) c h w")
+            ref_image_tensor = self.ref_image_processor.preprocess(
+                ref_image_tensor, height=height, width=width
+            )
+            ref_image_tensor = ref_image_tensor.to(dtype=self.vae.dtype, device=self.vae.device)
+            ref_image_latents = self.vae.encode(ref_image_tensor).latent_dist.mean
+            ref_image_latents = ref_image_latents * 0.18215
+
+            face_mask = face_mask.unsqueeze(1).to(
+                dtype=self.face_locator.dtype, device=self.face_locator.device
+            )
+            face_mask = repeat(face_mask, "b f c h w -> b (repeat f) c h w", repeat=video_length)
+            face_mask = face_mask.transpose(1, 2)
+            cond_face_mask = self.face_locator(face_mask)
+            mask_cond_fea = (
+                torch.cat([torch.zeros_like(cond_face_mask), cond_face_mask], dim=0)
+                if do_classifier_free_guidance
+                else cond_face_mask
+            )
+
+            cond_full_mask = [
+                mask.to(device=self.denoising_unet.device, dtype=self.denoising_unet.dtype)
+                for mask in pixel_values_full_mask
+            ]
+            cond_face_attn_mask = [
+                mask.to(device=self.denoising_unet.device, dtype=self.denoising_unet.dtype)
+                for mask in pixel_values_face_mask
+            ]
+            cond_lip_mask = [
+                mask.to(device=self.denoising_unet.device, dtype=self.denoising_unet.dtype)
+                for mask in pixel_values_lip_mask
+            ]
+            pixel_values_full_mask = (
+                [torch.cat([mask] * 2) for mask in cond_full_mask]
+                if do_classifier_free_guidance
+                else cond_full_mask
+            )
+            pixel_values_face_mask = (
+                [torch.cat([mask] * 2) for mask in cond_face_attn_mask]
+                if do_classifier_free_guidance
+                else cond_face_attn_mask
+            )
+            pixel_values_lip_mask = (
+                [torch.cat([mask] * 2) for mask in cond_lip_mask]
+                if do_classifier_free_guidance
+                else cond_lip_mask
+            )
+
+            uncond_audio_tensor = torch.zeros_like(audio_tensor)
+            audio_embedding = (
+                torch.cat([uncond_audio_tensor, audio_tensor], dim=0)
+                if do_classifier_free_guidance
+                else audio_tensor
+            )
+            audio_embedding = audio_embedding.to(
+                dtype=self.denoising_unet.dtype, device=self.denoising_unet.device
+            )
+
+        num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
+        try:
+            with self.progress_bar(total=num_inference_steps) as progress_bar:
+                for i, t in enumerate(timesteps):
+                    with torch.no_grad():
+                        if i == 0:
+                            self.reference_unet(
+                                ref_image_latents.repeat(
+                                    (2 if do_classifier_free_guidance else 1), 1, 1, 1
+                                ),
+                                torch.zeros_like(t),
+                                encoder_hidden_states=encoder_hidden_states,
+                                return_dict=False,
+                            )
+                            reference_control_reader.update(reference_control_writer)
+
+                        latent_model_input = (
+                            torch.cat([latents] * 2)
+                            if do_classifier_free_guidance
+                            else latents
+                        )
+                        latent_model_input = self.scheduler.scale_model_input(
+                            latent_model_input, t
+                        )
+                        noise_pred = self.denoising_unet(
+                            latent_model_input,
+                            t,
+                            encoder_hidden_states=encoder_hidden_states,
+                            mask_cond_fea=mask_cond_fea,
+                            full_mask=pixel_values_full_mask,
+                            face_mask=pixel_values_face_mask,
+                            lip_mask=pixel_values_lip_mask,
+                            audio_embedding=audio_embedding,
+                            motion_scale=motion_scale,
+                            return_dict=False,
+                        )[0]
+
+                        if do_classifier_free_guidance:
+                            noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
+                            noise_pred = noise_pred_uncond + guidance_scale * (
+                                noise_pred_text - noise_pred_uncond
+                            )
+
+                        latents = self.scheduler.step(
+                            noise_pred,
+                            t,
+                            latents,
+                            **extra_step_kwargs,
+                            return_dict=False,
+                        )[0]
+
+                    reward_timestep = self._reward_timestep(timesteps, i)
+                    if use_reward_guidance and self._should_apply_reward_guidance(
+                        reward_timestep, i, reward_guidance_config
+                    ):
+                        latents, reward_log = self._apply_reward_guidance(
+                            latents=latents,
+                            reward_model=reward_model,
+                            reward_timestep=reward_timestep,
+                            reward_config=reward_guidance_config,
+                            do_classifier_free_guidance=do_classifier_free_guidance,
+                            face_emb=face_emb,
+                            encoder_hidden_states=encoder_hidden_states,
+                            mask_cond_fea=mask_cond_fea,
+                            audio_embedding=audio_embedding,
+                            pixel_values_full_mask=pixel_values_full_mask,
+                            pixel_values_face_mask=pixel_values_face_mask,
+                            pixel_values_lip_mask=pixel_values_lip_mask,
+                            motion_scale=motion_scale,
+                        )
+                        reward_log["step_index"] = float(i)
+                        reward_logs.append(reward_log)
+
+                    if (
+                        i == len(timesteps) - 1
+                        or (i + 1) > num_warmup_steps
+                        and (i + 1) % self.scheduler.order == 0
+                    ):
+                        progress_bar.update()
+                        if callback is not None and i % callback_steps == 0:
+                            step_idx = i // getattr(self.scheduler, "order", 1)
+                            callback(step_idx, t, latents)
+        finally:
+            reference_control_reader.clear()
+            reference_control_writer.clear()
+
+        with torch.no_grad():
+            images = self.decode_latents(latents)
+        if output_type == "tensor":
+            images = torch.from_numpy(images)
+
+        if not return_dict:
+            return images
+
+        return RewardGuidedFaceAnimatePipelineOutput(
+            videos=images,
+            latents=latents,
+            reward_guidance=reward_logs,
+        )
