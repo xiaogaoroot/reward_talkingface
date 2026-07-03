@@ -24,12 +24,16 @@ from hallo2_lrm_reward.data import (
     HDTFIdentityPairDatasetConfig,
     HDTFSyncPairDataset,
     HDTFSyncPairDatasetConfig,
+    HDTFSyncV2Dataset,
+    HDTFSyncV2DatasetConfig,
 )
 from hallo2_lrm_reward.models import (
     Hallo2LRMRewardModel,
     Hallo2LRMRewardModelConfig,
     Hallo2SyncRewardModel,
     Hallo2SyncRewardModelConfig,
+    Hallo2SyncRewardV2Model,
+    Hallo2SyncRewardV2ModelConfig,
 )
 from hallo2_lrm_reward.training import (
     IdentityRewardV21Criterion,
@@ -38,6 +42,8 @@ from hallo2_lrm_reward.training import (
     PairwiseRewardCriterionConfig,
     SyncRewardV1Criterion,
     SyncRewardV1CriterionConfig,
+    SyncRewardV2Criterion,
+    SyncRewardV2CriterionConfig,
 )
 
 
@@ -77,6 +83,17 @@ def _is_sync_config(cfg) -> bool:
     dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
     loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
     return objective == "sync_reward_v1" or dataset_type in {"sync", "sync_pair", "sync_offset"} or loss_type == "sync_reward_v1"
+
+
+def _is_sync_v2_config(cfg) -> bool:
+    objective = str(cfg.get("objective", "")).lower()
+    dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
+    loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
+    return (
+        objective == "sync_reward_v2"
+        or dataset_type == "sync_context"
+        or loss_type == "sync_reward_v2"
+    )
 
 
 def _candidate_dataset_cfg(cfg) -> HDTFIdentityCandidateDatasetConfig:
@@ -122,6 +139,21 @@ def _sync_dataset_cfg(cfg) -> HDTFSyncPairDatasetConfig:
     return HDTFSyncPairDatasetConfig(**{key: value for key, value in data.items() if key in allowed})
 
 
+def _sync_v2_dataset_cfg(cfg) -> HDTFSyncV2DatasetConfig:
+    data = _as_container(cfg.dataset)
+    data.pop("type", None)
+    if "timestep" in cfg:
+        timestep = _as_container(cfg.timestep)
+        if "range" in timestep:
+            data["timestep_min"], data["timestep_max"] = timestep["range"]
+        if "low_noise_range" in timestep:
+            data["timestep_low_min"], data["timestep_low_max"] = timestep["low_noise_range"]
+        if "low_noise_prob" in timestep:
+            data["timestep_low_prob"] = timestep["low_noise_prob"]
+    allowed = {field.name for field in fields(HDTFSyncV2DatasetConfig)}
+    return HDTFSyncV2DatasetConfig(**{key: value for key, value in data.items() if key in allowed})
+
+
 def _identity_v21_loss_cfg(cfg) -> IdentityRewardV21CriterionConfig:
     data = _as_container(cfg.loss) if "loss" in cfg else {}
     data.pop("type", None)
@@ -134,6 +166,13 @@ def _sync_loss_cfg(cfg) -> SyncRewardV1CriterionConfig:
     data.pop("type", None)
     allowed = {field.name for field in fields(SyncRewardV1CriterionConfig)}
     return SyncRewardV1CriterionConfig(**{key: value for key, value in data.items() if key in allowed})
+
+
+def _sync_v2_loss_cfg(cfg) -> SyncRewardV2CriterionConfig:
+    data = _as_container(cfg.loss) if "loss" in cfg else {}
+    data.pop("type", None)
+    allowed = {field.name for field in fields(SyncRewardV2CriterionConfig)}
+    return SyncRewardV2CriterionConfig(**{key: value for key, value in data.items() if key in allowed})
 
 
 def _mean_dict(records: Iterable[Dict[str, float]]) -> Dict[str, float]:
@@ -227,6 +266,7 @@ def main():
         output_json = str(_resolve_eval_value(cfg, "output_json", ""))
     run_zt_equal = (
         not _is_sync_config(cfg)
+        and not _is_sync_v2_config(cfg)
         and not _is_v21_config(cfg)
         and not args.no_zt_equal
         and bool(_resolve_eval_value(cfg, "run_zt_equal", True))
@@ -236,7 +276,13 @@ def main():
     device = torch.device(requested_device if torch.cuda.is_available() or requested_device == "cpu" else "cpu")
     weight_dtype = _dtype_from_name(str(cfg.get("weight_dtype", "fp16")), device)
 
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        dataset_cfg = replace(
+            _sync_v2_dataset_cfg(cfg), identity_split=split, seed=seed
+        )
+        dataset = HDTFSyncV2Dataset(dataset_cfg)
+        criterion = SyncRewardV2Criterion(_sync_v2_loss_cfg(cfg))
+    elif _is_sync_config(cfg):
         dataset_cfg = replace(_sync_dataset_cfg(cfg), identity_split=split, seed=seed)
         dataset = HDTFSyncPairDataset(dataset_cfg)
         criterion = SyncRewardV1Criterion(_sync_loss_cfg(cfg))
@@ -263,7 +309,11 @@ def main():
     if not (checkpoint_dir / "hallo2_lrm_reward.pt").exists():
         raise FileNotFoundError(f"Missing reward checkpoint: {checkpoint_dir / 'hallo2_lrm_reward.pt'}")
 
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        model = Hallo2SyncRewardV2Model(
+            _dataclass_from_cfg(Hallo2SyncRewardV2ModelConfig, cfg.model)
+        )
+    elif _is_sync_config(cfg):
         model = Hallo2SyncRewardModel(_dataclass_from_cfg(Hallo2SyncRewardModelConfig, cfg.model))
     else:
         model = Hallo2LRMRewardModel(_dataclass_from_cfg(Hallo2LRMRewardModelConfig, cfg.model))
@@ -273,6 +323,7 @@ def main():
     model.eval()
 
     pair_records = []
+    control_records = []
     equal_records = []
     seen = 0
     max_samples = min(num_samples, len(dataset)) if num_samples > 0 else len(dataset)
@@ -280,21 +331,84 @@ def main():
         with torch.no_grad():
             loss, metrics = criterion.loss_and_metrics(model, batch)
         pair_records.append({key: float(value.detach().cpu()) for key, value in metrics.items()})
+        if (
+            _is_sync_v2_config(cfg)
+            and bool(_resolve_eval_value(cfg, "run_controls", False))
+        ):
+            controls = criterion.control_metrics(model, batch)
+            control_records.append(
+                {
+                    key: float(value.detach().cpu())
+                    for key, value in controls.items()
+                }
+            )
         if run_zt_equal:
             equal_records.append(_zt_equal_metrics(model, criterion, batch))
-        seen += len(batch["clip_id"] if _is_sync_config(cfg) else batch["ref_clip_id"])
+        seen += len(
+            batch["clip_id"]
+            if (_is_sync_config(cfg) or _is_sync_v2_config(cfg))
+            else batch["ref_clip_id"]
+        )
         if seen >= max_samples:
             break
 
+    pair_metrics = _mean_dict(pair_records)
+    if _is_sync_v2_config(cfg):
+        for bucket in ("t1_20", "t21_80", "t81_200"):
+            count = sum(record.get(f"{bucket}_count", 0.0) for record in pair_records)
+            if count > 0:
+                pair_metrics[f"{bucket}_top1_accuracy"] = sum(
+                    record.get(f"{bucket}_top1_sum", 0.0)
+                    for record in pair_records
+                ) / count
+                pair_metrics[f"{bucket}_offset_abs_error_mean"] = sum(
+                    record.get(f"{bucket}_offset_error_sum", 0.0)
+                    for record in pair_records
+                ) / count
+            pair_metrics[f"{bucket}_count"] = count
+            pair_metrics.pop(f"{bucket}_top1_sum", None)
+            pair_metrics.pop(f"{bucket}_offset_error_sum", None)
     result = {
         "config": str(Path(args.config).resolve()),
         "checkpoint": str(checkpoint_dir.resolve()),
         "split": split,
         "dataset_size": len(dataset),
         "num_samples": seen,
-        "pair_metrics": _mean_dict(pair_records),
+        "pair_metrics": pair_metrics,
+        "control_metrics": _mean_dict(control_records),
         "zt_equal_metrics": _mean_dict(equal_records) if run_zt_equal else {},
     }
+    if _is_sync_v2_config(cfg):
+        checks = {
+            "offset_top1_accuracy": pair_metrics.get(
+                "offset_top1_accuracy", 0.0
+            )
+            > 0.385,
+            "pair_rank_accuracy": pair_metrics.get(
+                "pair_rank_accuracy", 0.0
+            )
+            > 0.7563,
+            "offset_abs_error_mean": pair_metrics.get(
+                "offset_abs_error_mean", float("inf")
+            )
+            < 2.12,
+            "margin_pos_best_neg_mean": pair_metrics.get(
+                "margin_pos_best_neg_mean", float("-inf")
+            )
+            > 0.0,
+            "noise_top1_agreement": pair_metrics.get(
+                "noise_top1_agreement", 0.0
+            )
+            >= 0.8,
+            "noise_distribution_js": pair_metrics.get(
+                "noise_distribution_js", float("inf")
+            )
+            <= 0.05,
+        }
+        result["guidance_acceptance"] = {
+            "passed": all(checks.values()),
+            "checks": checks,
+        }
     text = json.dumps(result, indent=2, sort_keys=True)
     print(text)
     if output_json:

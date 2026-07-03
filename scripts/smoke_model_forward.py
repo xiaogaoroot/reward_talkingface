@@ -21,12 +21,16 @@ from hallo2_lrm_reward.data import (
     HDTFIdentityPairDatasetConfig,
     HDTFSyncPairDataset,
     HDTFSyncPairDatasetConfig,
+    HDTFSyncV2Dataset,
+    HDTFSyncV2DatasetConfig,
 )
 from hallo2_lrm_reward.models import (
     Hallo2LRMRewardModel,
     Hallo2LRMRewardModelConfig,
     Hallo2SyncRewardModel,
     Hallo2SyncRewardModelConfig,
+    Hallo2SyncRewardV2Model,
+    Hallo2SyncRewardV2ModelConfig,
 )
 from hallo2_lrm_reward.training import (
     IdentityRewardV21Criterion,
@@ -35,6 +39,8 @@ from hallo2_lrm_reward.training import (
     PairwiseRewardCriterionConfig,
     SyncRewardV1Criterion,
     SyncRewardV1CriterionConfig,
+    SyncRewardV2Criterion,
+    SyncRewardV2CriterionConfig,
 )
 
 
@@ -63,6 +69,17 @@ def _is_sync_config(cfg) -> bool:
     dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
     loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
     return objective == "sync_reward_v1" or dataset_type in {"sync", "sync_pair", "sync_offset"} or loss_type == "sync_reward_v1"
+
+
+def _is_sync_v2_config(cfg) -> bool:
+    objective = str(cfg.get("objective", "")).lower()
+    dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
+    loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
+    return (
+        objective == "sync_reward_v2"
+        or dataset_type == "sync_context"
+        or loss_type == "sync_reward_v2"
+    )
 
 
 def _candidate_dataset_cfg(cfg) -> HDTFIdentityCandidateDatasetConfig:
@@ -108,6 +125,21 @@ def _sync_dataset_cfg(cfg) -> HDTFSyncPairDatasetConfig:
     return HDTFSyncPairDatasetConfig(**{key: value for key, value in data.items() if key in allowed})
 
 
+def _sync_v2_dataset_cfg(cfg) -> HDTFSyncV2DatasetConfig:
+    data = _as_container(cfg.dataset)
+    data.pop("type", None)
+    if "timestep" in cfg:
+        timestep = _as_container(cfg.timestep)
+        if "range" in timestep:
+            data["timestep_min"], data["timestep_max"] = timestep["range"]
+        if "low_noise_range" in timestep:
+            data["timestep_low_min"], data["timestep_low_max"] = timestep["low_noise_range"]
+        if "low_noise_prob" in timestep:
+            data["timestep_low_prob"] = timestep["low_noise_prob"]
+    allowed = {field.name for field in fields(HDTFSyncV2DatasetConfig)}
+    return HDTFSyncV2DatasetConfig(**{key: value for key, value in data.items() if key in allowed})
+
+
 def _loss_cfg(cfg) -> IdentityRewardV21CriterionConfig:
     data = _as_container(cfg.loss) if "loss" in cfg else {}
     data.pop("type", None)
@@ -120,6 +152,13 @@ def _sync_loss_cfg(cfg) -> SyncRewardV1CriterionConfig:
     data.pop("type", None)
     allowed = {field.name for field in fields(SyncRewardV1CriterionConfig)}
     return SyncRewardV1CriterionConfig(**{key: value for key, value in data.items() if key in allowed})
+
+
+def _sync_v2_loss_cfg(cfg) -> SyncRewardV2CriterionConfig:
+    data = _as_container(cfg.loss) if "loss" in cfg else {}
+    data.pop("type", None)
+    allowed = {field.name for field in fields(SyncRewardV2CriterionConfig)}
+    return SyncRewardV2CriterionConfig(**{key: value for key, value in data.items() if key in allowed})
 
 
 class TinyScheduler:
@@ -234,6 +273,67 @@ class TinySyncRewardModel(TinyRewardModel):
         return self.sync_head(feature).squeeze(-1).mean(dim=-1)
 
 
+class TinySyncRewardV2Model(TinyRewardModel):
+    def __init__(self, sync_dim=64, offsets=(-8, -6, -4, -2, 0, 2, 4, 6, 8)):
+        super().__init__(projection_dim=sync_dim)
+        self.visual = nn.Linear(4, sync_dim)
+        self.audio = nn.Linear(768, sync_dim)
+        self.offsets = tuple(int(offset) for offset in offsets)
+        self.aligned_offset_index = self.offsets.index(0)
+        self.max_abs_offset = max(abs(offset) for offset in self.offsets)
+        self.cfg = types.SimpleNamespace(
+            min_valid_pairs=8, negative_temperature=0.05
+        )
+
+    def _relative_reward(self, curves, valid):
+        positive = curves[:, self.aligned_offset_index]
+        negative_mask = valid.clone()
+        negative_mask[:, self.aligned_offset_index] = False
+        values = (curves / 0.05).masked_fill(~negative_mask, float("-inf"))
+        count = negative_mask.sum(dim=-1).float()
+        return positive - 0.05 * (
+            torch.logsumexp(values, dim=-1) - count.log()
+        )
+
+    def forward_batch(self, *, noisy_latents, timesteps, batch, enable_grad=False):
+        del timesteps, enable_grad
+        visual = noisy_latents.mean(dim=(3, 4)).transpose(1, 2)
+        visual = F.normalize(self.visual(visual), dim=-1)
+        audio = batch["audio_tensor_context"].float().mean(dim=(2, 3))
+        audio = F.normalize(self.audio(audio), dim=-1)
+        audio_mask = batch["audio_valid_mask"].bool()
+        video_mask = batch["video_valid_mask"].bool()
+        curves = []
+        counts = []
+        valid_offsets = []
+        for offset in self.offsets:
+            indices = (
+                self.max_abs_offset
+                + torch.arange(visual.shape[1], device=visual.device)
+                + offset
+            )
+            pair_mask = video_mask & audio_mask[:, indices]
+            similarity = (visual * audio[:, indices]).sum(dim=-1)
+            count = pair_mask.sum(dim=-1)
+            curves.append(
+                (similarity * pair_mask.float()).sum(dim=-1)
+                / count.clamp_min(1).float()
+            )
+            counts.append(count)
+            valid_offsets.append(count >= int(self.cfg.min_valid_pairs))
+        curves = torch.stack(curves, dim=-1)
+        valid = torch.stack(valid_offsets, dim=-1)
+        return {
+            "correlation_curve": curves,
+            "valid_offset_mask": valid,
+            "valid_pair_count": torch.stack(counts, dim=-1),
+            "local_similarity": torch.einsum("btd,bld->btl", visual, audio),
+            "visual_feature": visual,
+            "audio_feature": audio,
+            "reward": self._relative_reward(curves, valid),
+        }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="hallo2_lrm_reward/configs/hdtf_identity_reward_v1.yaml")
@@ -241,7 +341,10 @@ def main():
     args = parser.parse_args()
 
     cfg = OmegaConf.load(args.config)
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        dataset = HDTFSyncV2Dataset(_sync_v2_dataset_cfg(cfg))
+        criterion = SyncRewardV2Criterion(_sync_v2_loss_cfg(cfg))
+    elif _is_sync_config(cfg):
         dataset = HDTFSyncPairDataset(_sync_dataset_cfg(cfg))
         criterion = SyncRewardV1Criterion(_sync_loss_cfg(cfg))
     elif _is_candidate_config(cfg):
@@ -254,7 +357,12 @@ def main():
     batch = dataset.collate_fn([dataset[0]])
 
     if args.real:
-        if _is_sync_config(cfg):
+        if _is_sync_v2_config(cfg):
+            model_cfg = Hallo2SyncRewardV2ModelConfig(
+                **OmegaConf.to_container(cfg.model, resolve=True)
+            )
+            model = Hallo2SyncRewardV2Model(model_cfg)
+        elif _is_sync_config(cfg):
             model_cfg = Hallo2SyncRewardModelConfig(**OmegaConf.to_container(cfg.model, resolve=True))
             model = Hallo2SyncRewardModel(model_cfg)
         else:
@@ -265,7 +373,12 @@ def main():
         model.to(device)
         model.cast_frozen_modules(_dtype_from_name(str(cfg.get("weight_dtype", "fp16")), device))
     else:
-        if _is_sync_config(cfg):
+        if _is_sync_v2_config(cfg):
+            model = TinySyncRewardV2Model(
+                sync_dim=int(cfg.model.sync_dim),
+                offsets=tuple(int(offset) for offset in cfg.model.offsets),
+            )
+        elif _is_sync_config(cfg):
             model = TinySyncRewardModel(projection_dim=int(cfg.model.projection_dim))
         else:
             model = TinyRewardModel(projection_dim=int(cfg.model.projection_dim))
@@ -280,24 +393,46 @@ def main():
     assert grad_norm > 0.0
 
     assert torch.isfinite(loss), loss
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        assert "noise_top1_agreement" in metrics
+        assert "noise_distribution_js" in metrics
+    elif _is_sync_config(cfg):
         assert "offset_top1_accuracy" in metrics
     elif _is_candidate_config(cfg):
         assert abs(float(metrics["video_norm"]) - 1.0) < 1.0e-4
     else:
         assert abs(float(metrics["video_pos_norm"]) - 1.0) < 1.0e-4
         assert abs(float(metrics["video_neg_norm"]) - 1.0) < 1.0e-4
-    if not _is_sync_config(cfg):
+    if not _is_sync_config(cfg) and not _is_sync_v2_config(cfg):
         assert abs(float(metrics["ref_norm"]) - 1.0) < 1.0e-4
     summary = {
         "mode": "real" if args.real else "dummy",
-        "objective": "sync_offset" if _is_sync_config(cfg) else ("candidate" if _is_candidate_config(cfg) else "pair"),
+        "objective": (
+            "sync_context"
+            if _is_sync_v2_config(cfg)
+            else (
+                "sync_offset"
+                if _is_sync_config(cfg)
+                else ("candidate" if _is_candidate_config(cfg) else "pair")
+            )
+        ),
         "loss": round(float(loss.detach()), 6),
         "grad_norm": round(grad_norm, 6),
     }
-    if not _is_sync_config(cfg):
+    if not _is_sync_config(cfg) and not _is_sync_v2_config(cfg):
         summary["ref_norm"] = round(float(metrics["ref_norm"]), 6)
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        summary.update(
+            {
+                "offset_top1_accuracy": round(float(metrics["offset_top1_accuracy"]), 6),
+                "offset_abs_error_mean": round(float(metrics["offset_abs_error_mean"]), 6),
+                "pair_rank_accuracy": round(float(metrics["pair_rank_accuracy"]), 6),
+                "margin_pos_best_neg_mean": round(float(metrics["margin_pos_best_neg_mean"]), 6),
+                "noise_distribution_js": round(float(metrics["noise_distribution_js"]), 6),
+                "noise_top1_agreement": round(float(metrics["noise_top1_agreement"]), 6),
+            }
+        )
+    elif _is_sync_config(cfg):
         summary.update(
             {
                 "offset_top1_accuracy": round(float(metrics["offset_top1_accuracy"]), 6),

@@ -17,6 +17,8 @@ from hallo2_lrm_reward.data import (
     HDTFIdentityPairDatasetConfig,
     HDTFSyncPairDataset,
     HDTFSyncPairDatasetConfig,
+    HDTFSyncV2Dataset,
+    HDTFSyncV2DatasetConfig,
 )
 
 
@@ -34,6 +36,12 @@ def _is_sync_config(cfg) -> bool:
     objective = str(cfg.get("objective", "")).lower()
     dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
     return objective == "sync_reward_v1" or dataset_type in {"sync", "sync_pair", "sync_offset"}
+
+
+def _is_sync_v2_config(cfg) -> bool:
+    objective = str(cfg.get("objective", "")).lower()
+    dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
+    return objective == "sync_reward_v2" or dataset_type == "sync_context"
 
 
 def _candidate_dataset_cfg(cfg) -> HDTFIdentityCandidateDatasetConfig:
@@ -79,6 +87,21 @@ def _sync_dataset_cfg(cfg) -> HDTFSyncPairDatasetConfig:
     return HDTFSyncPairDatasetConfig(**{key: value for key, value in data.items() if key in allowed})
 
 
+def _sync_v2_dataset_cfg(cfg) -> HDTFSyncV2DatasetConfig:
+    data = _as_container(cfg.dataset)
+    data.pop("type", None)
+    if "timestep" in cfg:
+        timestep = _as_container(cfg.timestep)
+        if "range" in timestep:
+            data["timestep_min"], data["timestep_max"] = timestep["range"]
+        if "low_noise_range" in timestep:
+            data["timestep_low_min"], data["timestep_low_max"] = timestep["low_noise_range"]
+        if "low_noise_prob" in timestep:
+            data["timestep_low_prob"] = timestep["low_noise_prob"]
+    allowed = {field.name for field in fields(HDTFSyncV2DatasetConfig)}
+    return HDTFSyncV2DatasetConfig(**{key: value for key, value in data.items() if key in allowed})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="hallo2_lrm_reward/configs/hdtf_identity_reward_v1.yaml")
@@ -86,7 +109,9 @@ def main():
     args = parser.parse_args()
 
     cfg = OmegaConf.load(args.config)
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        dataset = HDTFSyncV2Dataset(_sync_v2_dataset_cfg(cfg))
+    elif _is_sync_config(cfg):
         dataset = HDTFSyncPairDataset(_sync_dataset_cfg(cfg))
     elif _is_candidate_config(cfg):
         dataset = HDTFIdentityCandidateDataset(_candidate_dataset_cfg(cfg))
@@ -97,7 +122,26 @@ def main():
     batch = dataset.collate_fn([item])
 
     assert "pose" not in item and "video_pose" not in item
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        assert item["audio_tensor_context"].shape[0] == (
+            int(cfg.dataset.n_sample_frames)
+            + 2 * max(abs(int(offset)) for offset in cfg.dataset.offsets)
+        )
+        assert item["audio_valid_mask"].all()
+        assert item["video_valid_mask"].all()
+        assert int(item["offsets"][int(item["target_offset_index"])]) == 0
+        for key in (
+            "pixel_values_vid",
+            "pixel_values_ref_img",
+            "face_emb",
+            "audio_tensor_context",
+            "audio_valid_mask",
+            "video_valid_mask",
+            "offsets",
+            "target_offset_index",
+        ):
+            assert key in item, key
+    elif _is_sync_config(cfg):
         assert "audio_tensor_random" not in item
         assert item["audio_tensor_offsets"].shape[0] == item["offsets"].numel()
         assert int((item["offsets"] == 0).sum()) == 1
@@ -165,7 +209,21 @@ def main():
         "face_emb_shape": tuple(batch["face_emb"].shape),
         "mask_levels": [tuple(x.shape) for x in batch["pixel_values_full_mask"]],
     }
-    if _is_sync_config(cfg):
+    if _is_sync_v2_config(cfg):
+        summary.update(
+            {
+                "mode": "sync_context",
+                "clip_id": item["clip_id"],
+                "vid_shape": tuple(batch["pixel_values_vid"].shape),
+                "audio_context_shape": tuple(
+                    batch["audio_tensor_context"].shape
+                ),
+                "audio_valid_count": int(item["audio_valid_mask"].sum()),
+                "video_valid_count": int(item["video_valid_mask"].sum()),
+                "offsets": item["offsets"].tolist(),
+            }
+        )
+    elif _is_sync_config(cfg):
         summary.update(
             {
                 "mode": "sync_offset",

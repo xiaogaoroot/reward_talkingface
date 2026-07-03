@@ -37,6 +37,8 @@ from hallo2_lrm_reward.models import (
     Hallo2LRMRewardModelConfig,
     Hallo2SyncRewardModel,
     Hallo2SyncRewardModelConfig,
+    Hallo2SyncRewardV2Model,
+    Hallo2SyncRewardV2ModelConfig,
 )
 
 
@@ -96,6 +98,33 @@ def process_audio_emb(audio_emb):
     return torch.stack(concatenated_tensors, dim=0)
 
 
+def build_reward_audio_context(
+    audio_emb: torch.Tensor,
+    *,
+    chunk_start: int,
+    clip_length: int,
+    valid_audio_length: int,
+    max_abs_offset: int = 8,
+):
+    context_length = int(clip_length) + 2 * int(max_abs_offset)
+    indices = (
+        torch.arange(context_length)
+        + int(chunk_start)
+        - int(max_abs_offset)
+    )
+    valid = (indices >= 0) & (indices < int(valid_audio_length))
+    clamped = indices.clamp(0, max(int(audio_emb.shape[0]) - 1, 0)).long()
+    context = audio_emb[clamped].clone()
+    context[~valid] = 0
+    video_indices = torch.arange(int(clip_length)) + int(chunk_start)
+    video_valid = video_indices < int(valid_audio_length)
+    return (
+        context.unsqueeze(0),
+        valid.unsqueeze(0),
+        video_valid.unsqueeze(0),
+    )
+
+
 def cut_audio(audio_path, save_dir, length=60):
     audio = AudioSegment.from_wav(audio_path)
     segment_length = length * 1000
@@ -141,7 +170,10 @@ def _build_reward_model(reward_checkpoint: str, net: Net, pipeline, scheduler, d
         raise FileNotFoundError(f"Missing reward checkpoint: {checkpoint_file}")
     checkpoint = torch.load(checkpoint_file, map_location="cpu")
     reward_type = str(checkpoint.get("reward_type", "identity_reward")).lower()
-    if reward_type == "sync_reward_v1":
+    if reward_type == "sync_reward_v2":
+        reward_cls = Hallo2SyncRewardV2Model
+        reward_cfg = Hallo2SyncRewardV2ModelConfig(**checkpoint["config"])
+    elif reward_type == "sync_reward_v1":
         reward_cls = Hallo2SyncRewardModel
         reward_cfg = Hallo2SyncRewardModelConfig(**checkpoint["config"])
     else:
@@ -319,9 +351,14 @@ def inference_process(args: argparse.Namespace):
             val_noise_scheduler,
             device,
         )
+    default_reward_start_t = (
+        80
+        if getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+        else 200
+    )
     reward_guidance_config = RewardGuidanceConfig(
         scale=reward_guidance_scale,
-        start_t=int(config.get("reward_guidance_start_t", 200)),
+        start_t=int(config.get("reward_guidance_start_t", default_reward_start_t)),
         end_t=int(config.get("reward_guidance_end_t", 1)),
         every_n=int(config.get("reward_guidance_every_n", 1)),
         max_delta_rms=float(config.get("reward_guidance_max_delta_rms", 0.03)),
@@ -378,12 +415,43 @@ def inference_process(args: argparse.Namespace):
             pixel_motion_values = pixel_motion_values * mask
             pixel_values_ref_img[:, 1:] = pixel_motion_values
 
+        chunk_start = chunk_index * clip_length
         audio_tensor = audio_emb[
-            chunk_index * clip_length: min((chunk_index + 1) * clip_length, audio_emb.shape[0])
+            chunk_start: min((chunk_index + 1) * clip_length, audio_emb.shape[0])
         ]
         audio_tensor = audio_tensor.unsqueeze(0)
         audio_tensor = audio_tensor.to(device=net.audioproj.device, dtype=net.audioproj.dtype)
         audio_tensor = net.audioproj(audio_tensor)
+
+        chunk_reward_model = reward_model
+        reward_audio_context = None
+        reward_audio_valid_mask = None
+        reward_video_valid_mask = None
+        if getattr(reward_model, "reward_type", "") == "sync_reward_v2":
+            (
+                reward_audio_context,
+                reward_audio_valid_mask,
+                reward_video_valid_mask,
+            ) = build_reward_audio_context(
+                audio_emb,
+                chunk_start=chunk_start,
+                clip_length=clip_length,
+                valid_audio_length=total_audio_length,
+                max_abs_offset=reward_model.max_abs_offset,
+            )
+            if int(reward_video_valid_mask.sum()) < int(reward_model.cfg.min_valid_pairs):
+                chunk_reward_model = None
+            else:
+                reward_audio_context = reward_audio_context.to(
+                    device=net.audioproj.device, dtype=net.audioproj.dtype
+                )
+                reward_audio_context = net.audioproj(reward_audio_context)
+                reward_audio_valid_mask = reward_audio_valid_mask.to(
+                    device=device
+                )
+                reward_video_valid_mask = reward_video_valid_mask.to(
+                    device=device
+                )
 
         pipeline_output = pipeline(
             ref_image=pixel_values_ref_img,
@@ -400,8 +468,11 @@ def inference_process(args: argparse.Namespace):
             guidance_scale=config.cfg_scale,
             generator=generator,
             motion_scale=motion_scale,
-            reward_model=reward_model,
+            reward_model=chunk_reward_model,
             reward_guidance_config=reward_guidance_config,
+            reward_audio_context=reward_audio_context,
+            reward_audio_valid_mask=reward_audio_valid_mask,
+            reward_video_valid_mask=reward_video_valid_mask,
         )
         for item in pipeline_output.reward_guidance or []:
             item = dict(item)

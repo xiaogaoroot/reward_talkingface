@@ -5,7 +5,7 @@ import os
 import sys
 import time
 import traceback
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -35,7 +35,12 @@ from hallo.models.unet_2d_condition import UNet2DConditionModel
 from hallo.models.unet_3d import UNet3DConditionModel
 from hallo.utils.util import tensor_to_video_batch
 
-from hallo2_lrm_reward.data import HDTFIdentityPairDataset, HDTFIdentityPairDatasetConfig
+from hallo2_lrm_reward.data import (
+    HDTFIdentityPairDataset,
+    HDTFIdentityPairDatasetConfig,
+    HDTFSyncV2Dataset,
+    HDTFSyncV2DatasetConfig,
+)
 from hallo2_lrm_reward.inference import RewardGuidanceConfig, RewardGuidedFaceAnimatePipeline
 from hallo2_lrm_reward.inference.reward_guided_inference_long import (
     Net,
@@ -44,6 +49,7 @@ from hallo2_lrm_reward.inference.reward_guided_inference_long import (
     _resolve_existing_or_hallo2,
     _resolve_existing_or_repo,
     _weight_dtype,
+    build_reward_audio_context,
 )
 
 
@@ -81,6 +87,12 @@ def _parse_scales(value: str) -> List[float]:
     if not scales:
         raise ValueError("At least one scale is required")
     return scales
+
+
+def _parse_int_list(value: Optional[str]) -> List[int]:
+    if value is None or str(value).strip().lower() in {"", "none", "null"}:
+        return []
+    return [int(part) for part in str(value).replace(",", " ").split() if part.strip()]
 
 
 def _resolve_config_path(value: str, *, fallback_root: Path) -> Path:
@@ -126,9 +138,34 @@ def _load_rows(
         os.chdir(REPO_ROOT)
         reward_config = OmegaConf.load(reward_config_path)
         dataset_kwargs = OmegaConf.to_container(reward_config.dataset, resolve=True)
-        dataset_cfg = HDTFIdentityPairDatasetConfig(**dataset_kwargs)
-        dataset_cfg = replace(dataset_cfg, identity_split=identity_split)
-        dataset = HDTFIdentityPairDataset(dataset_cfg)
+        dataset_type = str(dataset_kwargs.pop("type", "")).lower()
+        if (
+            str(reward_config.get("objective", "")).lower() == "sync_reward_v2"
+            or dataset_type == "sync_context"
+        ):
+            allowed = {field.name for field in fields(HDTFSyncV2DatasetConfig)}
+            dataset_cfg = HDTFSyncV2DatasetConfig(
+                **{
+                    key: value
+                    for key, value in dataset_kwargs.items()
+                    if key in allowed
+                }
+            )
+            dataset_cfg = replace(dataset_cfg, identity_split=identity_split)
+            dataset = HDTFSyncV2Dataset(dataset_cfg)
+        else:
+            allowed = {
+                field.name for field in fields(HDTFIdentityPairDatasetConfig)
+            }
+            dataset_cfg = HDTFIdentityPairDatasetConfig(
+                **{
+                    key: value
+                    for key, value in dataset_kwargs.items()
+                    if key in allowed
+                }
+            )
+            dataset_cfg = replace(dataset_cfg, identity_split=identity_split)
+            dataset = HDTFIdentityPairDataset(dataset_cfg)
         rows = dataset.rows
     finally:
         os.chdir(old_cwd)
@@ -321,8 +358,14 @@ def _generate_one(
     output_path: Path,
     reward_log_path: Path,
     scale: float,
+    scale_label: str,
     seed: int,
+    sample_index: int,
+    sample_name: str,
     guidance_config: RewardGuidanceConfig,
+    generation_face_emb_alpha: float,
+    reward_face_emb_alpha: Optional[float],
+    capture_latent_timesteps: Optional[Sequence[int]] = None,
 ) -> dict:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
@@ -343,11 +386,22 @@ def _generate_one(
 
     tensor_result = []
     reward_logs = []
+    captured_latent_records = []
     generator = _seed_everything(seed)
+    capture_latent_timesteps = list(capture_latent_timesteps or [])
+    captured_latents_path = output_path.parent / "captured_latents.jsonl"
+    if capture_latent_timesteps:
+        captured_latents_path.write_text("", encoding="utf-8")
 
     source_image_pixels = condition["pixel_values_ref"]
     source_image_face_region = condition["face_region"]
     source_image_face_emb = condition["face_emb"]
+    generation_face_emb = source_image_face_emb * float(generation_face_emb_alpha)
+    reward_face_emb = (
+        source_image_face_emb * float(reward_face_emb_alpha)
+        if reward_face_emb_alpha is not None
+        else None
+    )
 
     for chunk_index in range(times):
         print(
@@ -386,15 +440,50 @@ def _generate_one(
             pixel_motion_values = pixel_motion_values * mask
             pixel_values_ref_img[:, 1:] = pixel_motion_values
 
-        audio_tensor = audio_emb[chunk_index * clip_length: (chunk_index + 1) * clip_length]
+        chunk_start = chunk_index * clip_length
+        audio_tensor = audio_emb[chunk_start: (chunk_index + 1) * clip_length]
         audio_tensor = audio_tensor.unsqueeze(0)
         audio_tensor = audio_tensor.to(device=net.audioproj.device, dtype=net.audioproj.dtype)
         audio_tensor = net.audioproj(audio_tensor)
 
+        chunk_reward_model = (
+            reward_model if abs(scale) > 1.0e-12 else None
+        )
+        reward_audio_context = None
+        reward_audio_valid_mask = None
+        reward_video_valid_mask = None
+        if getattr(chunk_reward_model, "reward_type", "") == "sync_reward_v2":
+            (
+                reward_audio_context,
+                reward_audio_valid_mask,
+                reward_video_valid_mask,
+            ) = build_reward_audio_context(
+                audio_emb,
+                chunk_start=chunk_start,
+                clip_length=clip_length,
+                valid_audio_length=audio_length,
+                max_abs_offset=chunk_reward_model.max_abs_offset,
+            )
+            if int(reward_video_valid_mask.sum()) < int(
+                chunk_reward_model.cfg.min_valid_pairs
+            ):
+                chunk_reward_model = None
+            else:
+                reward_audio_context = reward_audio_context.to(
+                    device=net.audioproj.device, dtype=net.audioproj.dtype
+                )
+                reward_audio_context = net.audioproj(reward_audio_context)
+                reward_audio_valid_mask = reward_audio_valid_mask.to(
+                    device=net.audioproj.device
+                )
+                reward_video_valid_mask = reward_video_valid_mask.to(
+                    device=net.audioproj.device
+                )
+
         pipeline_output = pipeline(
             ref_image=pixel_values_ref_img,
             audio_tensor=audio_tensor,
-            face_emb=source_image_face_emb,
+            face_emb=generation_face_emb,
             face_mask=source_image_face_region,
             pixel_values_full_mask=condition["full_mask"],
             pixel_values_face_mask=condition["face_mask"],
@@ -406,9 +495,65 @@ def _generate_one(
             guidance_scale=float(config.cfg_scale),
             generator=generator,
             motion_scale=motion_scale,
-            reward_model=reward_model if abs(scale) > 1.0e-12 else None,
+            reward_model=chunk_reward_model,
             reward_guidance_config=guidance_config,
+            reward_audio_context=reward_audio_context,
+            reward_audio_valid_mask=reward_audio_valid_mask,
+            reward_video_valid_mask=reward_video_valid_mask,
+            reward_face_emb=reward_face_emb,
+            capture_latent_timesteps=capture_latent_timesteps,
         )
+        for timestep, capture in sorted((pipeline_output.captured_latents or {}).items()):
+            latent_dir = output_path.parent / "latents"
+            latent_dir.mkdir(parents=True, exist_ok=True)
+            latent_path = latent_dir / f"chunk{chunk_index:03d}_t{int(timestep):04d}.pt"
+            latent_tensor = capture["latents"].detach().cpu().contiguous().to(torch.float16)
+            torch.save(
+                {
+                    "latents": latent_tensor,
+                    "timestep": int(timestep),
+                    "chunk_index": int(chunk_index),
+                    "next_step_index": int(capture["next_step_index"]),
+                    "sample_index": int(sample_index),
+                    "sample_name": sample_name,
+                    "clip_id": row["clip_id"],
+                    "identity_key": row["identity_key"],
+                    "scale": float(scale),
+                    "scale_label": scale_label,
+                    "seed": int(seed),
+                    "generation_face_emb_alpha": float(generation_face_emb_alpha),
+                    "reward_face_emb_alpha": (
+                        None
+                        if reward_face_emb_alpha is None
+                        else float(reward_face_emb_alpha)
+                    ),
+                    "motion_scale": list(motion_scale),
+                },
+                latent_path,
+            )
+            record = {
+                "sample_index": int(sample_index),
+                "sample_name": sample_name,
+                "clip_id": row["clip_id"],
+                "identity_key": row["identity_key"],
+                "scale": float(scale),
+                "scale_label": scale_label,
+                "seed": int(seed),
+                "chunk_index": int(chunk_index),
+                "timestep": int(timestep),
+                "next_step_index": int(capture["next_step_index"]),
+                "latent_path": str(latent_path),
+                "output_video_path": str(output_path),
+                "generation_face_emb_alpha": float(generation_face_emb_alpha),
+                "reward_face_emb_alpha": (
+                    None
+                    if reward_face_emb_alpha is None
+                    else float(reward_face_emb_alpha)
+                ),
+                "motion_scale": list(motion_scale),
+            }
+            captured_latent_records.append(record)
+            _write_jsonl(captured_latents_path, record)
         for item in pipeline_output.reward_guidance or []:
             item = dict(item)
             item["clip_id"] = row["clip_id"]
@@ -443,6 +588,7 @@ def _generate_one(
         "valid_frames": int(valid_frames),
         "chunks": int(times),
         "reward_steps": int(len(reward_logs)),
+        "captured_latents": int(len(captured_latent_records)),
     }
 
 
@@ -458,11 +604,14 @@ def main() -> None:
     parser.add_argument("--scales", default="0,0.01")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seed-per-clip", action="store_true", default=True)
-    parser.add_argument("--reward-guidance-start-t", type=int, default=200)
+    parser.add_argument("--reward-guidance-start-t", type=int, default=None)
     parser.add_argument("--reward-guidance-end-t", type=int, default=1)
     parser.add_argument("--reward-guidance-every-n", type=int, default=1)
     parser.add_argument("--reward-guidance-max-delta-rms", type=float, default=0.03)
     parser.add_argument("--no-reward-guidance-log-score-after", action="store_true")
+    parser.add_argument("--generation-face-emb-alpha", type=float, default=1.0)
+    parser.add_argument("--reward-face-emb-alpha", type=float, default=1.0)
+    parser.add_argument("--capture-latent-timesteps", default="")
     parser.add_argument("--recompute-audio", action="store_true")
     parser.add_argument("--audio-key", default=None)
     args = parser.parse_args()
@@ -480,6 +629,7 @@ def main() -> None:
     config = OmegaConf.load(config_path)
     _resolve_hallo2_paths(config)
     scales = _parse_scales(args.scales)
+    capture_latent_timesteps = _parse_int_list(args.capture_latent_timesteps)
 
     rows, total_split_rows = _load_rows(
         reward_config_path,
@@ -554,6 +704,13 @@ def main() -> None:
         "scales": scales,
         "seed": int(args.seed),
         "seed_per_clip": bool(args.seed_per_clip),
+        "generation_face_emb_alpha": float(args.generation_face_emb_alpha),
+        "reward_face_emb_alpha": (
+            None
+            if args.reward_face_emb_alpha is None
+            else float(args.reward_face_emb_alpha)
+        ),
+        "capture_latent_timesteps": capture_latent_timesteps,
         "recompute_audio": bool(args.recompute_audio),
         "audio_key": audio_key,
     }
@@ -596,7 +753,16 @@ def main() -> None:
             seed = int(args.seed + sample_index if args.seed_per_clip else args.seed)
             guidance_config = RewardGuidanceConfig(
                 scale=float(scale),
-                start_t=int(args.reward_guidance_start_t),
+                start_t=int(
+                    args.reward_guidance_start_t
+                    if args.reward_guidance_start_t is not None
+                    else (
+                        80
+                        if getattr(reward_model, "reward_type", "")
+                        == "sync_reward_v2"
+                        else 200
+                    )
+                ),
                 end_t=int(args.reward_guidance_end_t),
                 every_n=int(args.reward_guidance_every_n),
                 max_delta_rms=float(args.reward_guidance_max_delta_rms),
@@ -611,6 +777,12 @@ def main() -> None:
                 "audio_path": row["audio_path"],
                 "scale": float(scale),
                 "seed": int(seed),
+                "generation_face_emb_alpha": float(args.generation_face_emb_alpha),
+                "reward_face_emb_alpha": (
+                    None
+                    if args.reward_face_emb_alpha is None
+                    else float(args.reward_face_emb_alpha)
+                ),
                 "output_path": str(output_video),
             }
             try:
@@ -624,8 +796,18 @@ def main() -> None:
                     output_path=output_video,
                     reward_log_path=reward_log,
                     scale=float(scale),
+                    scale_label=scale_label,
                     seed=seed,
+                    sample_index=sample_index,
+                    sample_name=sample_name,
                     guidance_config=guidance_config,
+                    generation_face_emb_alpha=float(args.generation_face_emb_alpha),
+                    reward_face_emb_alpha=(
+                        None
+                        if args.reward_face_emb_alpha is None
+                        else float(args.reward_face_emb_alpha)
+                    ),
+                    capture_latent_timesteps=capture_latent_timesteps,
                 )
                 run_meta.update(result)
                 run_dir.mkdir(parents=True, exist_ok=True)

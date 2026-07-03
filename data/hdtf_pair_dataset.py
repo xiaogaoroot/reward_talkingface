@@ -60,6 +60,8 @@ class HDTFIdentityPairDatasetConfig:
     val_identity_fraction: float = 0.1
     val_identity_count: int = 0
     split_seed: int = 42
+    similar_negative_map_path: Optional[str] = None
+    use_similar_negative_ref_identity: bool = False
 
 
 class HDTFIdentityPairDataset(Dataset):
@@ -77,6 +79,10 @@ class HDTFIdentityPairDataset(Dataset):
         self.rows = self._filter_identity_split([self._normalize_row(row) for row in rows])
         if not self.rows:
             raise ValueError(f"No rows remain after identity_split={cfg.identity_split!r}")
+        self.clip_id_to_index = {row["clip_id"]: index for index, row in enumerate(self.rows)}
+        if bool(cfg.use_similar_negative_ref_identity):
+            self._apply_similar_negative_ref_identities(cfg.similar_negative_map_path)
+        self.similar_negative_by_clip = self._load_similar_negative_map(cfg.similar_negative_map_path)
 
         self.identity_to_indices: Dict[str, List[int]] = {}
         for index, row in enumerate(self.rows):
@@ -151,6 +157,61 @@ class HDTFIdentityPairDataset(Dataset):
         split_keys = self._split_identity_keys(rows)[split]
         return [row for row in rows if row["identity_key"] in split_keys]
 
+    def _load_similar_negative_map(self, map_path: Optional[str]) -> Dict[str, tuple]:
+        if map_path is None or str(map_path).lower() in {"", "none", "null"}:
+            return {}
+        path = _resolve_path(Path.cwd(), str(map_path)).resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"similar_negative_map_path does not exist: {path}")
+
+        mapping = {}
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                ref_clip_id = str(record["ref_clip_id"])
+                neg_clip_id = str(record["negative_clip_id"])
+                ref_index = self.clip_id_to_index.get(ref_clip_id)
+                neg_index = self.clip_id_to_index.get(neg_clip_id)
+                if ref_index is None or neg_index is None:
+                    continue
+                mapping[ref_clip_id] = (neg_index, float(record.get("cosine", float("nan"))))
+        if not mapping:
+            raise ValueError(
+                f"No usable similar-negative pairs from {path} after identity_split={self.cfg.identity_split!r}"
+            )
+        return mapping
+
+    def _apply_similar_negative_ref_identities(self, map_path: Optional[str]) -> None:
+        if map_path is None or str(map_path).lower() in {"", "none", "null"}:
+            raise ValueError("use_similar_negative_ref_identity requires similar_negative_map_path")
+        path = _resolve_path(Path.cwd(), str(map_path)).resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"similar_negative_map_path does not exist: {path}")
+
+        identity_by_clip = {}
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                clip_id = str(record["ref_clip_id"])
+                if "ref_identity" in record:
+                    identity_by_clip[clip_id] = str(record["ref_identity"])
+
+        missing = []
+        for row in self.rows:
+            identity = identity_by_clip.get(row["clip_id"])
+            if identity is None:
+                missing.append(row["clip_id"])
+                continue
+            row["identity_key"] = identity
+        if missing:
+            raise ValueError(
+                f"Missing ref_identity for {len(missing)} clips in {path}; first missing clip: {missing[0]}"
+            )
+
     @staticmethod
     def _load_image(path: Path, mode: str = "RGB") -> Image.Image:
         return Image.open(path).convert(mode)
@@ -164,11 +225,14 @@ class HDTFIdentityPairDataset(Dataset):
             choice = self.rng.choice(candidates)
         return choice
 
-    def _sample_negative_index(self, identity: str) -> int:
+    def _sample_negative_index(self, identity: str, clip_id: Optional[str] = None):
+        if clip_id is not None and clip_id in self.similar_negative_by_clip:
+            neg_index, similarity = self.similar_negative_by_clip[clip_id]
+            return neg_index, "similar_map", similarity
         neg_identity = identity
         while neg_identity == identity:
             neg_identity = self.rng.choice(self.identity_keys)
-        return self.rng.choice(self.identity_to_indices[neg_identity])
+        return self.rng.choice(self.identity_to_indices[neg_identity]), "random", float("nan")
 
     def _choose_start(self, video_length: int) -> int:
         min_start = max(0, int(self.cfg.audio_margin))
@@ -240,7 +304,8 @@ class HDTFIdentityPairDataset(Dataset):
         pos_row = self.rows[index]
         identity = pos_row["identity_key"]
         ref_row = self.rows[self._sample_same_identity_index(identity, index)]
-        neg_row = self.rows[self._sample_negative_index(identity)]
+        neg_index, neg_source, neg_similarity = self._sample_negative_index(identity, pos_row["clip_id"])
+        neg_row = self.rows[neg_index]
 
         pos_video, start_idx, _ = self._read_video_segment(pos_row)
         neg_video, _, _ = self._read_video_segment(neg_row)
@@ -261,6 +326,8 @@ class HDTFIdentityPairDataset(Dataset):
             "ref_clip_id": ref_row["clip_id"],
             "pos_clip_id": pos_row["clip_id"],
             "neg_clip_id": neg_row["clip_id"],
+            "neg_source": neg_source,
+            "neg_similarity": torch.tensor(neg_similarity, dtype=torch.float32),
         }
         item.update(masks)
         return item
@@ -275,6 +342,7 @@ class HDTFIdentityPairDataset(Dataset):
             "audio_tensor",
             "pixel_values_mask",
             "timestep",
+            "neg_similarity",
         ]
         collated = {key: torch.stack([item[key] for item in batch], dim=0) for key in tensor_keys}
         for key in ("pixel_values_face_mask", "pixel_values_lip_mask", "pixel_values_full_mask"):
@@ -282,6 +350,14 @@ class HDTFIdentityPairDataset(Dataset):
                 torch.stack([item[key][level] for item in batch], dim=0)
                 for level in range(len(batch[0][key]))
             ]
-        for key in ("ref_identity", "pos_identity", "neg_identity", "ref_clip_id", "pos_clip_id", "neg_clip_id"):
+        for key in (
+            "ref_identity",
+            "pos_identity",
+            "neg_identity",
+            "ref_clip_id",
+            "pos_clip_id",
+            "neg_clip_id",
+            "neg_source",
+        ):
             collated[key] = [item[key] for item in batch]
         return collated

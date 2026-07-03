@@ -48,6 +48,18 @@ Sync reward v1:
 /root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/scripts/smoke_model_forward.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v1.yaml
 ```
 
+Sync reward v2:
+
+```bash
+/root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/scripts/test_sync_v2.py
+/root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/scripts/smoke_dataset.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v2.yaml
+/root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/scripts/smoke_model_forward.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v2.yaml
+/root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/scripts/smoke_model_forward.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v2.yaml --real
+```
+
+Sync v2 extracts visual features without HALLO2 audio modules and correlates
+one 16-frame visual sequence against a 32-frame audio context.
+
 ## Training
 
 Identity reward v2.1:
@@ -60,6 +72,12 @@ Sync reward v1:
 
 ```bash
 /root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/training/train_reward.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v1.yaml
+```
+
+Sync reward v2:
+
+```bash
+/root/shared-nvme/gbs/envs/hallo2/bin/python hallo2_lrm_reward/training/train_reward.py --config hallo2_lrm_reward/configs/hdtf_sync_reward_v2.yaml
 ```
 
 ## Evaluation Models

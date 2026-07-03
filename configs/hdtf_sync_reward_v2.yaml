@@ -1,0 +1,80 @@
+hallo2_root: hallo2
+objective: sync_reward_v2
+output_dir: hallo2_lrm_reward/outputs/hdtf_sync_reward_v2
+seed: 42
+device: cuda
+weight_dtype: fp16
+
+dataset:
+  type: sync_context
+  manifest_path: hallo2/dataset/HDTF/metadata/hdtf_stage2.jsonl
+  dataset_root: hallo2/dataset/HDTF
+  img_size: [512, 512]
+  n_sample_frames: 16
+  n_motion_frames: 0
+  audio_margin: 2
+  audio_key: vocals_emb_base_all
+  offsets: [-8, -6, -4, -2, 0, 2, 4, 6, 8]
+  min_valid_pairs: 8
+  limit_rows: -1
+  seed: 42
+  identity_split: train
+  val_identity_fraction: 0.1
+  val_identity_count: 0
+  split_seed: 42
+
+timestep:
+  range: [1, 200]
+  low_noise_range: [1, 80]
+  low_noise_prob: 0.7
+
+model:
+  hallo2_root: hallo2
+  hallo2_config: configs/inference/long.yaml
+  audio_ckpt_dir: null
+  projection_dim: 768
+  face_embed_dim: 512
+  capture_down_indices: [0, 1]
+  freeze_hallo2: true
+  save_trainable_only: true
+  visual_layer_dim: 256
+  sync_dim: 512
+  mouth_dilation: 4
+  wide_dilation: 8
+  min_valid_pairs: 8
+  negative_temperature: 0.05
+  offsets: [-8, -6, -4, -2, 0, 2, 4, 6, 8]
+
+loss:
+  type: sync_reward_v2
+  soft_offset_weight: 1.0
+  hard_negative_weight: 1.0
+  local_contrastive_weight: 0.5
+  noise_distribution_weight: 0.2
+  noise_visual_weight: 0.1
+  offset_temperature: 0.1
+  offset_target_sigma: 2.0
+  local_temperature: 0.07
+  hard_negative_margin: 0.05
+
+optimization:
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-2
+  batch_size: 1
+  gradient_accumulation_steps: 8
+  max_steps: 8000
+  num_workers: 2
+  log_steps: 20
+  save_steps: 500
+  eval_steps: 500
+  grad_clip_norm: 1.0
+  early_stopping_patience: 4
+
+eval:
+  identity_split: val
+  num_samples: 200
+  batch_size: 1
+  num_workers: 0
+  checkpoint_path: hallo2_lrm_reward/outputs/hdtf_sync_reward_v2/best_val_loss
+  output_json: hallo2_lrm_reward/outputs/hdtf_sync_reward_v2/heldout_eval.json
+  run_controls: true

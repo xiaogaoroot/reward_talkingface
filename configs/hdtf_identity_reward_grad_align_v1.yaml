@@ -1,0 +1,57 @@
+objective: identity_reward_grad_align
+hallo2_root: hallo2
+output_dir: hallo2_lrm_reward/outputs/hdtf_identity_reward_grad_align_v1
+seed: 42
+device: cuda
+weight_dtype: fp16
+
+dataset:
+  manifest_path: hallo2/dataset/HDTF/metadata/hdtf_stage2.jsonl
+  dataset_root: hallo2/dataset/HDTF
+  img_size: [512, 512]
+  n_sample_frames: 14
+  n_motion_frames: 0
+  audio_margin: 2
+  audio_key: vocals_emb_base_all
+  timestep_min: 1
+  timestep_max: 120
+  limit_rows: -1
+  seed: 42
+  identity_split: all
+  similar_negative_map_path: hallo2_lrm_reward/outputs/hdtf_similar_negative_v1/similar_negative_by_clip.jsonl
+  use_similar_negative_ref_identity: true
+
+model:
+  hallo2_root: hallo2
+  hallo2_config: configs/inference/long.yaml
+  audio_ckpt_dir: null
+  projection_dim: 768
+  face_embed_dim: 512
+  capture_down_indices: [0, 1]
+  freeze_hallo2: true
+  save_trainable_only: true
+  video_condition_mode: zt_t_only
+
+loss:
+  type: pairwise_grad_align
+  noise_offset: 0.0
+  bt_weight: 1.0
+  grad_direction_weight: 0.2
+  noise_consistency_weight: 0.0
+  grad_direction_tau: 0.05
+  grad_direction_eps_rms: 0.01
+  teacher_model_path: hallo2/pretrained_models/face_analysis/models/glintr100.onnx
+  teacher_input_size: 112
+  teacher_crop_ratio: 0.75
+  teacher_num_frames: 1
+
+train:
+  batch_size: 1
+  num_workers: 2
+  max_steps: 0
+  max_epochs: 1
+  lr: 5.0e-5
+  weight_decay: 1.0e-2
+  log_steps: 20
+  save_steps: 1000
+  grad_clip_norm: 1.0

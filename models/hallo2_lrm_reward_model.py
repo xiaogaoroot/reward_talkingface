@@ -2,6 +2,7 @@ import gc
 import os
 import sys
 import types
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -62,6 +63,7 @@ class Hallo2LRMRewardModelConfig:
     capture_down_indices: Tuple[int, int] = (0, 1)
     freeze_hallo2: bool = True
     save_trainable_only: bool = True
+    video_condition_mode: str = "hallo2_conditioned"
 
 
 class Hallo2LRMRewardModel(nn.Module):
@@ -80,7 +82,19 @@ class Hallo2LRMRewardModel(nn.Module):
     ):
         super().__init__()
         self.cfg = cfg
-        self.manage_reference_attention = bool(manage_reference_attention)
+        self.video_condition_mode = str(cfg.video_condition_mode).lower()
+        if self.video_condition_mode in {"zt_t", "zt_t_only", "latent_t_only"}:
+            self.video_condition_mode = "zt_t_only"
+        elif self.video_condition_mode in {"hallo2", "hallo2_conditioned", "conditioned"}:
+            self.video_condition_mode = "hallo2_conditioned"
+        else:
+            raise ValueError(
+                "video_condition_mode must be one of: hallo2_conditioned, zt_t_only"
+            )
+        self.manage_reference_attention = (
+            bool(manage_reference_attention)
+            and self.video_condition_mode == "hallo2_conditioned"
+        )
         self.projection_dim = int(cfg.projection_dim)
         self.face_embed_dim = int(cfg.face_embed_dim)
         self.capture_down_indices = tuple(int(x) for x in cfg.capture_down_indices)
@@ -98,7 +112,6 @@ class Hallo2LRMRewardModel(nn.Module):
                 self.noise_scheduler,
                 self.ReferenceAttentionControl,
             ) = self._build_hallo2_modules(cfg)
-            self._patch_hallo_temporal_blocks()
         else:
             self.vae = hallo2_modules["vae"]
             self.reference_unet = hallo2_modules["reference_unet"]
@@ -108,6 +121,7 @@ class Hallo2LRMRewardModel(nn.Module):
             self.audioproj = hallo2_modules["audioproj"]
             self.noise_scheduler = hallo2_modules.get("noise_scheduler")
             self.ReferenceAttentionControl = hallo2_modules.get("ReferenceAttentionControl")
+        self._patch_hallo_temporal_blocks()
 
         channels = tuple(int(x) for x in self.denoising_unet.config.block_out_channels)
         low_idx, mid_idx = self.capture_down_indices
@@ -426,7 +440,8 @@ class Hallo2LRMRewardModel(nn.Module):
             sample = 2 * sample - 1.0
         emb = self._time_embedding(sample, timesteps)
         sample = self.denoising_unet.conv_in(sample)
-        sample = sample + mask_cond_fea
+        if mask_cond_fea is not None:
+            sample = sample + mask_cond_fea
 
         captured = {}
         for block_index, downsample_block in enumerate(self.denoising_unet.down_blocks):
@@ -470,6 +485,95 @@ class Hallo2LRMRewardModel(nn.Module):
         )
         return captured[low_idx], captured[mid_idx], high
 
+    @contextmanager
+    def _without_reference_attention_hooks(self):
+        restored_modules = []
+        for module in self.denoising_unet.modules():
+            original_forward = getattr(module, "_original_inner_forward", None)
+            if original_forward is None:
+                continue
+            restored_modules.append((module, module.forward))
+            module.forward = original_forward
+        try:
+            yield
+        finally:
+            for module, hooked_forward in restored_modules:
+                module.forward = hooked_forward
+
+    def _zero_attention_masks(
+        self,
+        batch_size: int,
+        frames: int,
+        height: int,
+        width: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ):
+        masks = []
+        for level in range(4):
+            level_height = max(1, height // (2 ** level))
+            level_width = max(1, width // (2 ** level))
+            masks.append(
+                torch.zeros(
+                    batch_size * frames,
+                    level_height * level_width,
+                    device=device,
+                    dtype=dtype,
+                )
+            )
+        return masks
+
+    def _zero_condition_for_latents(self, noisy_latents: torch.Tensor):
+        device = next(self.denoising_unet.parameters()).device
+        dtype = self.hallo2_dtype
+        batch_size, _, frames, height, width = noisy_latents.shape
+        cross_attention_dim = int(self.denoising_unet.config.cross_attention_dim)
+        encoder_hidden_states = torch.zeros(
+            batch_size,
+            4,
+            cross_attention_dim,
+            device=device,
+            dtype=dtype,
+        )
+        audio_embedding = torch.zeros(
+            batch_size,
+            frames,
+            int(getattr(self.audioproj, "context_tokens", 32)),
+            int(getattr(self.audioproj, "output_dim", cross_attention_dim)),
+            device=device,
+            dtype=dtype,
+        )
+        return (
+            encoder_hidden_states,
+            None,
+            audio_embedding,
+            self._zero_attention_masks(
+                batch_size,
+                frames,
+                height,
+                width,
+                dtype=dtype,
+                device=device,
+            ),
+            self._zero_attention_masks(
+                batch_size,
+                frames,
+                height,
+                width,
+                dtype=dtype,
+                device=device,
+            ),
+            self._zero_attention_masks(
+                batch_size,
+                frames,
+                height,
+                width,
+                dtype=dtype,
+                device=device,
+            ),
+        )
+
     @staticmethod
     def _pool(x: torch.Tensor) -> torch.Tensor:
         return x.mean(dim=(2, 3, 4))
@@ -497,7 +601,22 @@ class Hallo2LRMRewardModel(nn.Module):
         pixel_values_full_mask,
         pixel_values_face_mask,
         pixel_values_lip_mask,
+        motion_scale=None,
     ) -> torch.Tensor:
+        if self.video_condition_mode == "zt_t_only":
+            return self.video_features_from_prepared_condition(
+                noisy_latents=noisy_latents,
+                timesteps=timesteps,
+                encoder_hidden_states=None,
+                mask_cond_fea=None,
+                audio_embedding=None,
+                full_mask=None,
+                face_mask=None,
+                lip_mask=None,
+                motion_scale=None,
+                enable_grad=False,
+            )
+
         frames = noisy_latents.shape[2]
         try:
             with torch.no_grad():
@@ -532,7 +651,7 @@ class Hallo2LRMRewardModel(nn.Module):
                 full_mask=full_mask,
                 face_mask=face_mask,
                 lip_mask=lip_mask,
-                motion_scale=[1.0, 1.0, 1.0],
+                motion_scale=motion_scale if motion_scale is not None else [1.0, 1.0, 1.0],
                 enable_grad=False,
             )
         finally:
@@ -554,17 +673,40 @@ class Hallo2LRMRewardModel(nn.Module):
     ) -> torch.Tensor:
         grad_context = torch.enable_grad() if enable_grad else torch.no_grad()
         with grad_context:
-            low, mid, high = self._encode_unet_down_mid(
-                noisy_latents,
-                timesteps,
-                encoder_hidden_states,
-                mask_cond_fea,
-                audio_embedding,
-                full_mask,
-                face_mask,
-                lip_mask,
-                motion_scale=motion_scale,
-            )
+            if self.video_condition_mode == "zt_t_only":
+                (
+                    encoder_hidden_states,
+                    mask_cond_fea,
+                    audio_embedding,
+                    full_mask,
+                    face_mask,
+                    lip_mask,
+                ) = self._zero_condition_for_latents(noisy_latents)
+                motion_scale = None
+                with self._without_reference_attention_hooks():
+                    low, mid, high = self._encode_unet_down_mid(
+                        noisy_latents,
+                        timesteps,
+                        encoder_hidden_states,
+                        mask_cond_fea,
+                        audio_embedding,
+                        full_mask,
+                        face_mask,
+                        lip_mask,
+                        motion_scale=motion_scale,
+                    )
+            else:
+                low, mid, high = self._encode_unet_down_mid(
+                    noisy_latents,
+                    timesteps,
+                    encoder_hidden_states,
+                    mask_cond_fea,
+                    audio_embedding,
+                    full_mask,
+                    face_mask,
+                    lip_mask,
+                    motion_scale=motion_scale,
+                )
         return self._project_video(low, mid, high)
 
     def score_from_prepared_condition(
