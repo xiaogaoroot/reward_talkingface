@@ -37,33 +37,27 @@ def _correlation_only_model():
     return model
 
 
-def test_synthetic_offset_peak():
+def test_temporal_alignment_score_prefers_matched_audio():
     torch.manual_seed(0)
     model = _correlation_only_model()
     frames = 16
     dim = 32
-    desired_offset = 4
     visual = torch.nn.functional.normalize(
         torch.randn(1, frames, dim), dim=-1
     )
-    audio = torch.nn.functional.normalize(
-        torch.randn(1, 32, dim), dim=-1
+    audio_pos = visual.clone()
+    audio_neg = torch.nn.functional.normalize(
+        torch.randn(1, frames, dim), dim=-1
     )
-    for frame in range(frames):
-        audio[:, model.max_abs_offset + frame + desired_offset] = visual[:, frame]
-    audio = torch.nn.functional.normalize(audio, dim=-1)
-    valid_audio = torch.ones(1, 32, dtype=torch.bool)
+    valid_audio = torch.ones(1, frames, dtype=torch.bool)
     valid_video = torch.ones(1, frames, dtype=torch.bool)
-    output = model.correlate_features(
-        visual, audio, valid_audio, valid_video
+    pos = model._alignment_score(
+        visual, audio_pos, valid_video, valid_audio
     )
-    predicted = model.offsets[
-        int(output["correlation_curve"].argmax(dim=-1))
-    ]
-    assert predicted == desired_offset, (
-        predicted,
-        output["correlation_curve"],
+    neg = model._alignment_score(
+        visual, audio_neg, valid_video, valid_audio
     )
+    assert pos["score"].item() > neg["score"].item(), (pos, neg)
 
 
 def test_boundary_context_masks():
@@ -196,17 +190,14 @@ class _FakeGuidanceReward:
         reward = noisy_latents.float().mean(
             dim=tuple(range(1, noisy_latents.ndim))
         )
-        curve = reward[:, None] + torch.linspace(
-            -0.4, 0.4, 9, device=noisy_latents.device
-        )[None]
         return {
             "reward": reward,
-            "correlation_curve": curve,
-            "valid_pair_count": torch.full_like(curve, 16),
+            "score_aligned": reward,
+            "valid_pair_count": torch.full_like(reward, 16),
         }
 
 
-def test_guidance_requires_full_curve():
+def test_guidance_accepts_pairwise_sync_score():
     pipeline = RewardGuidedFaceAnimatePipeline.__new__(
         RewardGuidedFaceAnimatePipeline
     )
@@ -230,16 +221,19 @@ def test_guidance_requires_full_curve():
         reward_video_valid_mask=torch.ones(1, 2, dtype=torch.bool),
     )
     assert guided.shape == latents.shape
-    assert len(log["correlation_curve_before"]) == 9
-    assert len(log["correlation_curve_after"]) == 9
+    assert "correlation_curve_before" not in log
+    assert "correlation_curve_after" not in log
+    assert "score_aligned_before" in log
+    assert "score_aligned_after" in log
+    assert log["valid_pair_count_mean"] == 16.0
 
 
 def main():
-    test_synthetic_offset_peak()
+    test_temporal_alignment_score_prefers_matched_audio()
     test_boundary_context_masks()
     test_roi_containment()
     test_visual_encoder_bypasses_audio_modules()
-    test_guidance_requires_full_curve()
+    test_guidance_accepts_pairwise_sync_score()
     print("ok sync v2 structure tests")
 
 

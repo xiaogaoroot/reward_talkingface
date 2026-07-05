@@ -77,7 +77,7 @@ def _is_sync_v2_config(cfg) -> bool:
     loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
     return (
         objective == "sync_reward_v2"
-        or dataset_type == "sync_context"
+        or dataset_type in {"sync_context", "sync_bt_pair"}
         or loss_type == "sync_reward_v2"
     )
 
@@ -285,52 +285,43 @@ class TinySyncRewardV2Model(TinyRewardModel):
             min_valid_pairs=8, negative_temperature=0.05
         )
 
-    def _relative_reward(self, curves, valid):
-        positive = curves[:, self.aligned_offset_index]
-        negative_mask = valid.clone()
-        negative_mask[:, self.aligned_offset_index] = False
-        values = (curves / 0.05).masked_fill(~negative_mask, float("-inf"))
-        count = negative_mask.sum(dim=-1).float()
-        return positive - 0.05 * (
-            torch.logsumexp(values, dim=-1) - count.log()
-        )
-
     def forward_batch(self, *, noisy_latents, timesteps, batch, enable_grad=False):
         del timesteps, enable_grad
         visual = noisy_latents.mean(dim=(3, 4)).transpose(1, 2)
         visual = F.normalize(self.visual(visual), dim=-1)
-        audio = batch["audio_tensor_context"].float().mean(dim=(2, 3))
-        audio = F.normalize(self.audio(audio), dim=-1)
-        audio_mask = batch["audio_valid_mask"].bool()
+        audio_pos = F.normalize(
+            self.audio(batch["audio_tensor_pos"].float().mean(dim=(2, 3))),
+            dim=-1,
+        )
+        audio_neg = F.normalize(
+            self.audio(batch["audio_tensor_neg"].float().mean(dim=(2, 3))),
+            dim=-1,
+        )
         video_mask = batch["video_valid_mask"].bool()
-        curves = []
-        counts = []
-        valid_offsets = []
-        for offset in self.offsets:
-            indices = (
-                self.max_abs_offset
-                + torch.arange(visual.shape[1], device=visual.device)
-                + offset
-            )
-            pair_mask = video_mask & audio_mask[:, indices]
-            similarity = (visual * audio[:, indices]).sum(dim=-1)
-            count = pair_mask.sum(dim=-1)
-            curves.append(
-                (similarity * pair_mask.float()).sum(dim=-1)
-                / count.clamp_min(1).float()
-            )
-            counts.append(count)
-            valid_offsets.append(count >= int(self.cfg.min_valid_pairs))
-        curves = torch.stack(curves, dim=-1)
-        valid = torch.stack(valid_offsets, dim=-1)
+        pos_mask = video_mask & batch["audio_valid_mask_pos"].bool()
+        neg_mask = video_mask & batch["audio_valid_mask_neg"].bool()
+        sim_pos = (visual * audio_pos).sum(dim=-1)
+        sim_neg = (visual * audio_neg).sum(dim=-1)
+        count_pos = pos_mask.sum(dim=-1)
+        count_neg = neg_mask.sum(dim=-1)
+        score_pos = (
+            sim_pos * pos_mask.float()
+        ).sum(dim=-1) / count_pos.clamp_min(1).float()
+        score_neg = (
+            sim_neg * neg_mask.float()
+        ).sum(dim=-1) / count_neg.clamp_min(1).float()
         return {
-            "correlation_curve": curves,
-            "valid_offset_mask": valid,
-            "valid_pair_count": torch.stack(counts, dim=-1),
-            "local_similarity": torch.einsum("btd,bld->btl", visual, audio),
+            "score_pos": score_pos,
+            "score_neg": score_neg,
+            "margin": score_pos - score_neg,
+            "reward": score_pos,
             "visual_feature": visual,
-            "audio_feature": audio,
-            "reward": self._relative_reward(curves, valid),
+            "audio_feature_pos": audio_pos,
+            "audio_feature_neg": audio_neg,
+            "valid_pair_count_pos": count_pos,
+            "valid_pair_count_neg": count_neg,
+            "frame_similarity_pos": sim_pos,
+            "frame_similarity_neg": sim_neg,
         }
 
 
@@ -394,8 +385,8 @@ def main():
 
     assert torch.isfinite(loss), loss
     if _is_sync_v2_config(cfg):
-        assert "noise_top1_agreement" in metrics
-        assert "noise_distribution_js" in metrics
+        assert "pair_accuracy" in metrics
+        assert "noise_margin_abs" in metrics
     elif _is_sync_config(cfg):
         assert "offset_top1_accuracy" in metrics
     elif _is_candidate_config(cfg):
@@ -408,7 +399,7 @@ def main():
     summary = {
         "mode": "real" if args.real else "dummy",
         "objective": (
-            "sync_context"
+            "sync_bt_pair"
             if _is_sync_v2_config(cfg)
             else (
                 "sync_offset"
@@ -424,12 +415,12 @@ def main():
     if _is_sync_v2_config(cfg):
         summary.update(
             {
-                "offset_top1_accuracy": round(float(metrics["offset_top1_accuracy"]), 6),
-                "offset_abs_error_mean": round(float(metrics["offset_abs_error_mean"]), 6),
-                "pair_rank_accuracy": round(float(metrics["pair_rank_accuracy"]), 6),
-                "margin_pos_best_neg_mean": round(float(metrics["margin_pos_best_neg_mean"]), 6),
-                "noise_distribution_js": round(float(metrics["noise_distribution_js"]), 6),
-                "noise_top1_agreement": round(float(metrics["noise_top1_agreement"]), 6),
+                "pair_accuracy": round(float(metrics["pair_accuracy"]), 6),
+                "margin_mean": round(float(metrics["margin_mean"]), 6),
+                "score_pos_mean": round(float(metrics["score_pos_mean"]), 6),
+                "score_neg_mean": round(float(metrics["score_neg_mean"]), 6),
+                "noise_margin_abs": round(float(metrics["noise_margin_abs"]), 6),
+                "negative_offset_abs_mean": round(float(metrics["negative_offset_abs_mean"]), 6),
             }
         )
     elif _is_sync_config(cfg):

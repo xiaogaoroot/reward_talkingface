@@ -41,7 +41,7 @@ def _is_sync_config(cfg) -> bool:
 def _is_sync_v2_config(cfg) -> bool:
     objective = str(cfg.get("objective", "")).lower()
     dataset_type = str(cfg.dataset.get("type", "")).lower() if "dataset" in cfg else ""
-    return objective == "sync_reward_v2" or dataset_type == "sync_context"
+    return objective == "sync_reward_v2" or dataset_type in {"sync_context", "sync_bt_pair"}
 
 
 def _candidate_dataset_cfg(cfg) -> HDTFIdentityCandidateDatasetConfig:
@@ -123,22 +123,23 @@ def main():
 
     assert "pose" not in item and "video_pose" not in item
     if _is_sync_v2_config(cfg):
-        assert item["audio_tensor_context"].shape[0] == (
-            int(cfg.dataset.n_sample_frames)
-            + 2 * max(abs(int(offset)) for offset in cfg.dataset.offsets)
-        )
-        assert item["audio_valid_mask"].all()
+        assert item["audio_tensor_pos"].shape[0] == int(cfg.dataset.n_sample_frames)
+        assert item["audio_tensor_neg"].shape == item["audio_tensor_pos"].shape
+        assert item["audio_valid_mask_pos"].all()
+        assert item["audio_valid_mask_neg"].all()
         assert item["video_valid_mask"].all()
-        assert int(item["offsets"][int(item["target_offset_index"])]) == 0
+        assert int(item["negative_offset"]) != 0
         for key in (
             "pixel_values_vid",
             "pixel_values_ref_img",
             "face_emb",
-            "audio_tensor_context",
-            "audio_valid_mask",
+            "audio_tensor_pos",
+            "audio_tensor_neg",
+            "audio_valid_mask_pos",
+            "audio_valid_mask_neg",
             "video_valid_mask",
             "offsets",
-            "target_offset_index",
+            "negative_offset",
         ):
             assert key in item, key
     elif _is_sync_config(cfg):
@@ -212,15 +213,16 @@ def main():
     if _is_sync_v2_config(cfg):
         summary.update(
             {
-                "mode": "sync_context",
+                "mode": "sync_bt_pair",
                 "clip_id": item["clip_id"],
                 "vid_shape": tuple(batch["pixel_values_vid"].shape),
-                "audio_context_shape": tuple(
-                    batch["audio_tensor_context"].shape
-                ),
-                "audio_valid_count": int(item["audio_valid_mask"].sum()),
+                "audio_pos_shape": tuple(batch["audio_tensor_pos"].shape),
+                "audio_neg_shape": tuple(batch["audio_tensor_neg"].shape),
+                "audio_pos_valid_count": int(item["audio_valid_mask_pos"].sum()),
+                "audio_neg_valid_count": int(item["audio_valid_mask_neg"].sum()),
                 "video_valid_count": int(item["video_valid_mask"].sum()),
                 "offsets": item["offsets"].tolist(),
+                "negative_offset": int(item["negative_offset"]),
             }
         )
     elif _is_sync_config(cfg):

@@ -336,6 +336,7 @@ def inference_process(args: argparse.Namespace):
 
     disable_reward_guidance = bool(config.get("disable_reward_guidance", False))
     reward_guidance_scale = float(config.get("reward_guidance_scale", 0.01))
+    reward_lookahead_scale = float(config.get("reward_lookahead_scale", 0.0))
     reward_checkpoint = str(
         config.get(
             "reward_checkpoint",
@@ -343,7 +344,10 @@ def inference_process(args: argparse.Namespace):
         )
     )
     reward_model = None
-    if not disable_reward_guidance and reward_guidance_scale != 0:
+    if (
+        not disable_reward_guidance
+        and (reward_guidance_scale != 0 or reward_lookahead_scale != 0)
+    ):
         reward_model = _build_reward_model(
             reward_checkpoint,
             net,
@@ -363,6 +367,17 @@ def inference_process(args: argparse.Namespace):
         every_n=int(config.get("reward_guidance_every_n", 1)),
         max_delta_rms=float(config.get("reward_guidance_max_delta_rms", 0.03)),
         log_score_after=bool(config.get("reward_guidance_log_score_after", True)),
+        lookahead_scale=reward_lookahead_scale,
+        lookahead_start_t=int(config.get("reward_lookahead_start_t", 999)),
+        lookahead_end_t=int(config.get("reward_lookahead_end_t", 201)),
+        lookahead_every_n=int(config.get("reward_lookahead_every_n", 4)),
+        lookahead_probe_t=int(config.get("reward_lookahead_probe_t", 74)),
+        lookahead_max_delta_rms=float(
+            config.get("reward_lookahead_max_delta_rms", 0.01)
+        ),
+        lookahead_recompute_noise_pred=bool(
+            config.get("reward_lookahead_recompute_noise_pred", True)
+        ),
     )
 
     audio_emb = process_audio_emb(audio_emb)
@@ -561,6 +576,13 @@ def main():
     parser.add_argument("--reward_guidance_every_n", type=int, required=False)
     parser.add_argument("--reward_guidance_max_delta_rms", type=float, required=False)
     parser.add_argument("--reward_guidance_log_score_after", action="store_true", default=None)
+    parser.add_argument("--reward_lookahead_scale", type=float, required=False)
+    parser.add_argument("--reward_lookahead_start_t", type=int, required=False)
+    parser.add_argument("--reward_lookahead_end_t", type=int, required=False)
+    parser.add_argument("--reward_lookahead_every_n", type=int, required=False)
+    parser.add_argument("--reward_lookahead_probe_t", type=int, required=False)
+    parser.add_argument("--reward_lookahead_max_delta_rms", type=float, required=False)
+    parser.add_argument("--reward_lookahead_recompute_noise_pred", action="store_true", default=None)
     parser.add_argument("--disable_reward_guidance", action="store_true", default=None)
     args = parser.parse_args()
 

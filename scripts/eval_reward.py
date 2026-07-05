@@ -91,7 +91,7 @@ def _is_sync_v2_config(cfg) -> bool:
     loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
     return (
         objective == "sync_reward_v2"
-        or dataset_type == "sync_context"
+        or dataset_type in {"sync_context", "sync_bt_pair"}
         or loss_type == "sync_reward_v2"
     )
 
@@ -354,20 +354,43 @@ def main():
 
     pair_metrics = _mean_dict(pair_records)
     if _is_sync_v2_config(cfg):
-        for bucket in ("t1_20", "t21_80", "t81_200"):
+        for bucket in ("near_offset", "far_offset"):
             count = sum(record.get(f"{bucket}_count", 0.0) for record in pair_records)
             if count > 0:
-                pair_metrics[f"{bucket}_top1_accuracy"] = sum(
-                    record.get(f"{bucket}_top1_sum", 0.0)
-                    for record in pair_records
-                ) / count
-                pair_metrics[f"{bucket}_offset_abs_error_mean"] = sum(
-                    record.get(f"{bucket}_offset_error_sum", 0.0)
+                pair_metrics[f"{bucket}_accuracy"] = sum(
+                    record.get(f"{bucket}_accuracy_sum", 0.0)
                     for record in pair_records
                 ) / count
             pair_metrics[f"{bucket}_count"] = count
+            pair_metrics.pop(f"{bucket}_accuracy_sum", None)
+        for bucket in ("t1_20", "t21_80", "t81_200"):
+            count = sum(record.get(f"{bucket}_count", 0.0) for record in pair_records)
+            if count > 0:
+                if any(f"{bucket}_top1_sum" in record for record in pair_records):
+                    pair_metrics[f"{bucket}_top1_accuracy"] = sum(
+                        record.get(f"{bucket}_top1_sum", 0.0)
+                        for record in pair_records
+                    ) / count
+                if any(f"{bucket}_offset_error_sum" in record for record in pair_records):
+                    pair_metrics[f"{bucket}_offset_abs_error_mean"] = sum(
+                        record.get(f"{bucket}_offset_error_sum", 0.0)
+                        for record in pair_records
+                    ) / count
+                if any(f"{bucket}_accuracy_sum" in record for record in pair_records):
+                    pair_metrics[f"{bucket}_pair_accuracy"] = sum(
+                        record.get(f"{bucket}_accuracy_sum", 0.0)
+                        for record in pair_records
+                    ) / count
+                if any(f"{bucket}_margin_sum" in record for record in pair_records):
+                    pair_metrics[f"{bucket}_margin_mean"] = sum(
+                        record.get(f"{bucket}_margin_sum", 0.0)
+                        for record in pair_records
+                    ) / count
+            pair_metrics[f"{bucket}_count"] = count
             pair_metrics.pop(f"{bucket}_top1_sum", None)
             pair_metrics.pop(f"{bucket}_offset_error_sum", None)
+            pair_metrics.pop(f"{bucket}_accuracy_sum", None)
+            pair_metrics.pop(f"{bucket}_margin_sum", None)
     result = {
         "config": str(Path(args.config).resolve()),
         "checkpoint": str(checkpoint_dir.resolve()),
@@ -380,29 +403,16 @@ def main():
     }
     if _is_sync_v2_config(cfg):
         checks = {
-            "offset_top1_accuracy": pair_metrics.get(
-                "offset_top1_accuracy", 0.0
-            )
-            > 0.385,
-            "pair_rank_accuracy": pair_metrics.get(
-                "pair_rank_accuracy", 0.0
+            "pair_accuracy": pair_metrics.get(
+                "pair_accuracy", 0.0
             )
             > 0.7563,
-            "offset_abs_error_mean": pair_metrics.get(
-                "offset_abs_error_mean", float("inf")
+            "near_offset_accuracy": pair_metrics.get(
+                "near_offset_accuracy", 0.0
             )
-            < 2.12,
-            "margin_pos_best_neg_mean": pair_metrics.get(
-                "margin_pos_best_neg_mean", float("-inf")
-            )
-            > 0.0,
-            "noise_top1_agreement": pair_metrics.get(
-                "noise_top1_agreement", 0.0
-            )
-            >= 0.8,
-            "noise_distribution_js": pair_metrics.get(
-                "noise_distribution_js", float("inf")
-            )
+            > 0.65,
+            "margin_mean": pair_metrics.get("margin_mean", float("-inf")) > 0.0,
+            "noise_margin_abs": pair_metrics.get("noise_margin_abs", float("inf"))
             <= 0.05,
         }
         result["guidance_acceptance"] = {

@@ -24,6 +24,13 @@ class RewardGuidanceConfig:
     every_n: int = 1
     max_delta_rms: float = 0.03
     log_score_after: bool = True
+    lookahead_scale: float = 0.0
+    lookahead_start_t: int = 999
+    lookahead_end_t: int = 201
+    lookahead_every_n: int = 4
+    lookahead_probe_t: int = 74
+    lookahead_max_delta_rms: float = 0.01
+    lookahead_recompute_noise_pred: bool = True
 
 
 @dataclass
@@ -54,8 +61,154 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         return denoise_index % int(config.every_n) == 0
 
     @staticmethod
+    def _should_apply_reward_lookahead_guidance(
+        timestep: torch.Tensor,
+        denoise_index: int,
+        config: RewardGuidanceConfig,
+    ) -> bool:
+        timestep_value = int(timestep.detach().cpu().item())
+        if config.lookahead_scale == 0 or config.lookahead_every_n <= 0:
+            return False
+        if (
+            timestep_value < int(config.lookahead_end_t)
+            or timestep_value > int(config.lookahead_start_t)
+        ):
+            return False
+        return denoise_index % int(config.lookahead_every_n) == 0
+
+    @staticmethod
     def _rms(x: torch.Tensor) -> torch.Tensor:
         return x.float().pow(2).mean(dim=tuple(range(1, x.ndim)), keepdim=True).sqrt()
+
+    def _predict_original_and_epsilon(
+        self,
+        *,
+        model_output: torch.Tensor,
+        timestep: torch.Tensor,
+        sample: torch.Tensor,
+    ):
+        timestep_value = int(timestep.detach().cpu().item())
+        alpha_prod_t = self.scheduler.alphas_cumprod[timestep_value].to(
+            device=sample.device, dtype=sample.dtype
+        )
+        beta_prod_t = 1 - alpha_prod_t
+        prediction_type = str(self.scheduler.config.prediction_type)
+        if prediction_type == "epsilon":
+            pred_original_sample = (
+                sample - beta_prod_t.sqrt() * model_output
+            ) / alpha_prod_t.sqrt()
+            pred_epsilon = model_output
+        elif prediction_type == "sample":
+            pred_original_sample = model_output
+            pred_epsilon = (
+                sample - alpha_prod_t.sqrt() * pred_original_sample
+            ) / beta_prod_t.sqrt()
+        elif prediction_type == "v_prediction":
+            pred_original_sample = (
+                alpha_prod_t.sqrt() * sample - beta_prod_t.sqrt() * model_output
+            )
+            pred_epsilon = (
+                alpha_prod_t.sqrt() * model_output + beta_prod_t.sqrt() * sample
+            )
+        else:
+            raise ValueError(
+                "scheduler prediction_type must be epsilon, sample, or v_prediction; "
+                f"got {prediction_type}"
+            )
+
+        if bool(self.scheduler.config.thresholding):
+            pred_original_sample = self.scheduler._threshold_sample(pred_original_sample)
+        elif bool(self.scheduler.config.clip_sample):
+            pred_original_sample = pred_original_sample.clamp(
+                -float(self.scheduler.config.clip_sample_range),
+                float(self.scheduler.config.clip_sample_range),
+            )
+        return pred_original_sample, pred_epsilon
+
+    def _probe_latents_from_prediction(
+        self,
+        *,
+        pred_original_sample: torch.Tensor,
+        pred_epsilon: torch.Tensor,
+        probe_timestep: int,
+    ) -> torch.Tensor:
+        probe_timestep = int(probe_timestep)
+        if probe_timestep < 0 or probe_timestep >= len(self.scheduler.alphas_cumprod):
+            raise ValueError(
+                "lookahead_probe_t must be in scheduler training timestep range; "
+                f"got {probe_timestep}"
+            )
+        alpha_prod_probe = self.scheduler.alphas_cumprod[probe_timestep].to(
+            device=pred_original_sample.device,
+            dtype=pred_original_sample.dtype,
+        )
+        beta_prod_probe = 1 - alpha_prod_probe
+        probe_epsilon = pred_epsilon.detach()
+        if not pred_original_sample.requires_grad and pred_epsilon.requires_grad:
+            probe_epsilon = pred_epsilon
+        return (
+            alpha_prod_probe.sqrt() * pred_original_sample
+            + beta_prod_probe.sqrt() * probe_epsilon
+        )
+
+    def _score_reward_latents(
+        self,
+        *,
+        reward_model,
+        latents: torch.Tensor,
+        reward_timesteps: torch.Tensor,
+        do_classifier_free_guidance: bool,
+        face_emb: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        mask_cond_fea: torch.Tensor,
+        audio_embedding: torch.Tensor,
+        pixel_values_full_mask,
+        pixel_values_face_mask,
+        pixel_values_lip_mask,
+        motion_scale,
+        reward_audio_context=None,
+        reward_audio_valid_mask=None,
+        reward_video_valid_mask=None,
+        enable_grad: bool = False,
+    ):
+        if do_classifier_free_guidance:
+            encoder_hidden_states = encoder_hidden_states.chunk(2, dim=0)[1]
+            mask_cond_fea = mask_cond_fea.chunk(2, dim=0)[1]
+            audio_embedding = audio_embedding.chunk(2, dim=0)[1]
+            pixel_values_full_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_full_mask]
+            pixel_values_face_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_face_mask]
+            pixel_values_lip_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_lip_mask]
+
+        is_sync_v2 = getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+        if is_sync_v2:
+            output = reward_model.forward_from_prepared_condition(
+                noisy_latents=latents,
+                timesteps=reward_timesteps,
+                encoder_hidden_states=encoder_hidden_states,
+                mask_cond_fea=mask_cond_fea,
+                face_mask=pixel_values_face_mask,
+                lip_mask=pixel_values_lip_mask,
+                reward_audio_context=reward_audio_context,
+                reward_audio_valid_mask=reward_audio_valid_mask,
+                reward_video_valid_mask=reward_video_valid_mask,
+                enable_grad=enable_grad,
+            )
+            return output["reward"], output
+
+        score = reward_model.score_from_prepared_condition(
+            noisy_latents=latents,
+            timesteps=reward_timesteps,
+            face_emb=face_emb,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            audio_embedding=audio_embedding,
+            full_mask=pixel_values_full_mask,
+            face_mask=pixel_values_face_mask,
+            lip_mask=pixel_values_lip_mask,
+            motion_scale=motion_scale,
+            enable_grad=enable_grad,
+        )
+        return score, None
 
     def _apply_reward_guidance(
         self,
@@ -79,48 +232,29 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
     ):
         latents_for_grad = latents.detach().requires_grad_(True)
 
-        if do_classifier_free_guidance:
-            encoder_hidden_states = encoder_hidden_states.chunk(2, dim=0)[1]
-            mask_cond_fea = mask_cond_fea.chunk(2, dim=0)[1]
-            audio_embedding = audio_embedding.chunk(2, dim=0)[1]
-            pixel_values_full_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_full_mask]
-            pixel_values_face_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_face_mask]
-            pixel_values_lip_mask = [mask.chunk(2, dim=0)[1] for mask in pixel_values_lip_mask]
-
         reward_timesteps = reward_timestep.expand(latents_for_grad.shape[0]).to(
             device=latents_for_grad.device, dtype=torch.long
         )
 
         is_sync_v2 = getattr(reward_model, "reward_type", "") == "sync_reward_v2"
-        if is_sync_v2:
-            output = reward_model.forward_from_prepared_condition(
-                noisy_latents=latents_for_grad,
-                timesteps=reward_timesteps,
-                encoder_hidden_states=encoder_hidden_states,
-                mask_cond_fea=mask_cond_fea,
-                face_mask=pixel_values_face_mask,
-                lip_mask=pixel_values_lip_mask,
-                reward_audio_context=reward_audio_context,
-                reward_audio_valid_mask=reward_audio_valid_mask,
-                reward_video_valid_mask=reward_video_valid_mask,
-                enable_grad=True,
-            )
-            score = output["reward"]
-        else:
-            output = None
-            score = reward_model.score_from_prepared_condition(
-                noisy_latents=latents_for_grad,
-                timesteps=reward_timesteps,
-                face_emb=face_emb,
-                encoder_hidden_states=encoder_hidden_states,
-                mask_cond_fea=mask_cond_fea,
-                audio_embedding=audio_embedding,
-                full_mask=pixel_values_full_mask,
-                face_mask=pixel_values_face_mask,
-                lip_mask=pixel_values_lip_mask,
-                motion_scale=motion_scale,
-                enable_grad=True,
-            )
+        score, output = self._score_reward_latents(
+            reward_model=reward_model,
+            latents=latents_for_grad,
+            reward_timesteps=reward_timesteps,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            face_emb=face_emb,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            audio_embedding=audio_embedding,
+            pixel_values_full_mask=pixel_values_full_mask,
+            pixel_values_face_mask=pixel_values_face_mask,
+            pixel_values_lip_mask=pixel_values_lip_mask,
+            motion_scale=motion_scale,
+            reward_audio_context=reward_audio_context,
+            reward_audio_valid_mask=reward_audio_valid_mask,
+            reward_video_valid_mask=reward_video_valid_mask,
+            enable_grad=True,
+        )
         grad = torch.autograd.grad(score.sum(), latents_for_grad, retain_graph=False)[0]
 
         grad_rms = self._rms(grad).clamp_min(1.0e-8)
@@ -136,35 +270,47 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
 
         guided_latents = (latents_for_grad + delta).detach()
         log = {
+            "mode": "low_noise",
             "timestep": float(reward_timestep.detach().cpu().item()),
             "score_before": float(score.detach().mean().cpu()),
             "grad_rms": float(grad_rms.detach().mean().cpu()),
             "delta_rms": float(delta_rms.detach().mean().cpu()),
         }
         if output is not None:
-            log["correlation_curve_before"] = (
-                output["correlation_curve"].detach().mean(dim=0).cpu().tolist()
-            )
-            log["valid_pair_count"] = (
-                output["valid_pair_count"].detach().mean(dim=0).cpu().tolist()
-            )
+            if "correlation_curve" in output:
+                log["correlation_curve_before"] = (
+                    output["correlation_curve"].detach().mean(dim=0).cpu().tolist()
+                )
+            if "valid_pair_count" in output:
+                log["valid_pair_count_mean"] = float(
+                    output["valid_pair_count"].detach().float().mean().cpu()
+                )
+            if "score_aligned" in output:
+                log["score_aligned_before"] = float(
+                    output["score_aligned"].detach().mean().cpu()
+                )
 
         if bool(reward_config.log_score_after):
             with torch.no_grad():
-                if is_sync_v2:
-                    after_output = reward_model.forward_from_prepared_condition(
-                        noisy_latents=guided_latents,
-                        timesteps=reward_timesteps,
-                        encoder_hidden_states=encoder_hidden_states,
-                        mask_cond_fea=mask_cond_fea,
-                        face_mask=pixel_values_face_mask,
-                        lip_mask=pixel_values_lip_mask,
-                        reward_audio_context=reward_audio_context,
-                        reward_audio_valid_mask=reward_audio_valid_mask,
-                        reward_video_valid_mask=reward_video_valid_mask,
-                        enable_grad=False,
-                    )
-                    after_score = after_output["reward"]
+                after_score, after_output = self._score_reward_latents(
+                    reward_model=reward_model,
+                    latents=guided_latents,
+                    reward_timesteps=reward_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                    enable_grad=False,
+                )
+                if is_sync_v2 and "correlation_curve" in after_output:
                     log["correlation_curve_after"] = (
                         after_output["correlation_curve"]
                         .detach()
@@ -172,21 +318,160 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                         .cpu()
                         .tolist()
                     )
-                else:
-                    after_score = reward_model.score_from_prepared_condition(
-                        noisy_latents=guided_latents,
-                        timesteps=reward_timesteps,
-                        face_emb=face_emb,
-                        encoder_hidden_states=encoder_hidden_states,
-                        mask_cond_fea=mask_cond_fea,
-                        audio_embedding=audio_embedding,
-                        full_mask=pixel_values_full_mask,
-                        face_mask=pixel_values_face_mask,
-                        lip_mask=pixel_values_lip_mask,
-                        motion_scale=motion_scale,
-                        enable_grad=False,
+                if is_sync_v2 and "score_aligned" in after_output:
+                    log["score_aligned_after"] = float(
+                        after_output["score_aligned"].detach().mean().cpu()
                     )
                 log["score_after"] = float(after_score.detach().mean().cpu())
+
+        return guided_latents, log
+
+    def _apply_reward_lookahead_guidance(
+        self,
+        *,
+        latents: torch.Tensor,
+        noise_pred: torch.Tensor,
+        timestep: torch.Tensor,
+        reward_model,
+        reward_config: RewardGuidanceConfig,
+        do_classifier_free_guidance: bool,
+        face_emb: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        mask_cond_fea: torch.Tensor,
+        audio_embedding: torch.Tensor,
+        pixel_values_full_mask,
+        pixel_values_face_mask,
+        pixel_values_lip_mask,
+        motion_scale,
+        reward_audio_context=None,
+        reward_audio_valid_mask=None,
+        reward_video_valid_mask=None,
+    ):
+        latents_for_grad = latents.detach().requires_grad_(True)
+        pred_original_sample, pred_epsilon = self._predict_original_and_epsilon(
+            model_output=noise_pred.detach(),
+            timestep=timestep,
+            sample=latents_for_grad,
+        )
+        probe_timestep_value = int(reward_config.lookahead_probe_t)
+        probe_latents = self._probe_latents_from_prediction(
+            pred_original_sample=pred_original_sample,
+            pred_epsilon=pred_epsilon,
+            probe_timestep=probe_timestep_value,
+        )
+        probe_timesteps = torch.full(
+            (latents_for_grad.shape[0],),
+            probe_timestep_value,
+            device=latents_for_grad.device,
+            dtype=torch.long,
+        )
+
+        is_sync_v2 = getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+        score, output = self._score_reward_latents(
+            reward_model=reward_model,
+            latents=probe_latents,
+            reward_timesteps=probe_timesteps,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            face_emb=face_emb,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            audio_embedding=audio_embedding,
+            pixel_values_full_mask=pixel_values_full_mask,
+            pixel_values_face_mask=pixel_values_face_mask,
+            pixel_values_lip_mask=pixel_values_lip_mask,
+            motion_scale=motion_scale,
+            reward_audio_context=reward_audio_context,
+            reward_audio_valid_mask=reward_audio_valid_mask,
+            reward_video_valid_mask=reward_video_valid_mask,
+            enable_grad=True,
+        )
+        grad = torch.autograd.grad(score.sum(), latents_for_grad, retain_graph=False)[0]
+
+        grad_rms = self._rms(grad).clamp_min(1.0e-8)
+        delta = (
+            float(reward_config.lookahead_scale)
+            * grad
+            / grad_rms.to(dtype=grad.dtype)
+        )
+        delta_rms = self._rms(delta).clamp_min(1.0e-8)
+        if float(reward_config.lookahead_max_delta_rms) > 0:
+            clip = torch.clamp(
+                float(reward_config.lookahead_max_delta_rms) / delta_rms,
+                max=1.0,
+            ).to(dtype=delta.dtype)
+            delta = delta * clip
+            delta_rms = self._rms(delta)
+
+        guided_latents = (latents_for_grad + delta).detach()
+        log = {
+            "mode": "lookahead",
+            "timestep": float(timestep.detach().cpu().item()),
+            "probe_timestep": float(probe_timestep_value),
+            "score_before": float(score.detach().mean().cpu()),
+            "grad_rms": float(grad_rms.detach().mean().cpu()),
+            "delta_rms": float(delta_rms.detach().mean().cpu()),
+            "pred_x0_rms": float(self._rms(pred_original_sample).detach().mean().cpu()),
+            "probe_latents_rms": float(self._rms(probe_latents).detach().mean().cpu()),
+        }
+        if output is not None:
+            if "correlation_curve" in output:
+                log["correlation_curve_before"] = (
+                    output["correlation_curve"].detach().mean(dim=0).cpu().tolist()
+                )
+            if "valid_pair_count" in output:
+                log["valid_pair_count_mean"] = float(
+                    output["valid_pair_count"].detach().float().mean().cpu()
+                )
+            if "score_aligned" in output:
+                log["score_aligned_before"] = float(
+                    output["score_aligned"].detach().mean().cpu()
+                )
+
+        if bool(reward_config.log_score_after):
+            with torch.no_grad():
+                guided_pred_original_sample, guided_pred_epsilon = (
+                    self._predict_original_and_epsilon(
+                        model_output=noise_pred.detach(),
+                        timestep=timestep,
+                        sample=guided_latents,
+                    )
+                )
+                guided_probe_latents = self._probe_latents_from_prediction(
+                    pred_original_sample=guided_pred_original_sample,
+                    pred_epsilon=guided_pred_epsilon,
+                    probe_timestep=probe_timestep_value,
+                )
+                after_score, after_output = self._score_reward_latents(
+                    reward_model=reward_model,
+                    latents=guided_probe_latents,
+                    reward_timesteps=probe_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                    enable_grad=False,
+                )
+                log["score_after"] = float(after_score.detach().mean().cpu())
+                if is_sync_v2 and "correlation_curve" in after_output:
+                    log["correlation_curve_after"] = (
+                        after_output["correlation_curve"]
+                        .detach()
+                        .mean(dim=0)
+                        .cpu()
+                        .tolist()
+                    )
+                if is_sync_v2 and "score_aligned" in after_output:
+                    log["score_aligned_after"] = float(
+                        after_output["score_aligned"].detach().mean().cpu()
+                    )
 
         return guided_latents, log
 
@@ -231,7 +516,11 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         reward_guidance_config = reward_guidance_config or RewardGuidanceConfig()
         reward_face_emb = face_emb if reward_face_emb is None else reward_face_emb
         use_reward_guidance = (
-            reward_model is not None and float(reward_guidance_config.scale) != 0
+            reward_model is not None
+            and (
+                float(reward_guidance_config.scale) != 0
+                or float(reward_guidance_config.lookahead_scale) != 0
+            )
         )
         if (
             use_reward_guidance
@@ -361,6 +650,34 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                 dtype=self.denoising_unet.dtype, device=self.denoising_unet.device
             )
 
+        def _predict_noise_pred(current_latents: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+            latent_model_input = (
+                torch.cat([current_latents] * 2)
+                if do_classifier_free_guidance
+                else current_latents
+            )
+            latent_model_input = self.scheduler.scale_model_input(
+                latent_model_input, timestep
+            )
+            prediction = self.denoising_unet(
+                latent_model_input,
+                timestep,
+                encoder_hidden_states=encoder_hidden_states,
+                mask_cond_fea=mask_cond_fea,
+                full_mask=pixel_values_full_mask,
+                face_mask=pixel_values_face_mask,
+                lip_mask=pixel_values_lip_mask,
+                audio_embedding=audio_embedding,
+                motion_scale=motion_scale,
+                return_dict=False,
+            )[0]
+            if do_classifier_free_guidance:
+                noise_pred_uncond, noise_pred_text = prediction.chunk(2)
+                prediction = noise_pred_uncond + guidance_scale * (
+                    noise_pred_text - noise_pred_uncond
+                )
+            return prediction
+
         num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
         reference_ready = False
         try:
@@ -381,33 +698,37 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                             reference_control_reader.update(reference_control_writer)
                             reference_ready = True
 
-                        latent_model_input = (
-                            torch.cat([latents] * 2)
-                            if do_classifier_free_guidance
-                            else latents
-                        )
-                        latent_model_input = self.scheduler.scale_model_input(
-                            latent_model_input, t
-                        )
-                        noise_pred = self.denoising_unet(
-                            latent_model_input,
-                            t,
+                        noise_pred = _predict_noise_pred(latents, t)
+
+                    if use_reward_guidance and self._should_apply_reward_lookahead_guidance(
+                        t, i, reward_guidance_config
+                    ):
+                        latents, reward_log = self._apply_reward_lookahead_guidance(
+                            latents=latents,
+                            noise_pred=noise_pred,
+                            timestep=t,
+                            reward_model=reward_model,
+                            reward_config=reward_guidance_config,
+                            do_classifier_free_guidance=do_classifier_free_guidance,
+                            face_emb=reward_face_emb,
                             encoder_hidden_states=encoder_hidden_states,
                             mask_cond_fea=mask_cond_fea,
-                            full_mask=pixel_values_full_mask,
-                            face_mask=pixel_values_face_mask,
-                            lip_mask=pixel_values_lip_mask,
                             audio_embedding=audio_embedding,
+                            pixel_values_full_mask=pixel_values_full_mask,
+                            pixel_values_face_mask=pixel_values_face_mask,
+                            pixel_values_lip_mask=pixel_values_lip_mask,
                             motion_scale=motion_scale,
-                            return_dict=False,
-                        )[0]
+                            reward_audio_context=reward_audio_context,
+                            reward_audio_valid_mask=reward_audio_valid_mask,
+                            reward_video_valid_mask=reward_video_valid_mask,
+                        )
+                        reward_log["step_index"] = float(i)
+                        reward_logs.append(reward_log)
+                        if bool(reward_guidance_config.lookahead_recompute_noise_pred):
+                            with torch.no_grad():
+                                noise_pred = _predict_noise_pred(latents, t)
 
-                        if do_classifier_free_guidance:
-                            noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
-                            noise_pred = noise_pred_uncond + guidance_scale * (
-                                noise_pred_text - noise_pred_uncond
-                            )
-
+                    with torch.no_grad():
                         latents = self.scheduler.step(
                             noise_pred,
                             t,

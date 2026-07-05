@@ -138,7 +138,7 @@ def _is_sync_v2_config(cfg) -> bool:
     loss_type = str(cfg.loss.get("type", "")).lower() if "loss" in cfg else ""
     return (
         objective == "sync_reward_v2"
-        or dataset_type == "sync_context"
+        or dataset_type in {"sync_context", "sync_bt_pair"}
         or loss_type == "sync_reward_v2"
     )
 
@@ -317,11 +317,28 @@ def _evaluate(model, criterion, dataloader, num_samples: int) -> dict:
         count = totals.get(f"{bucket}_count", 0.0)
         result[f"{bucket}_count"] = count
         if count > 0:
-            result[f"{bucket}_top1_accuracy"] = (
-                totals.get(f"{bucket}_top1_sum", 0.0) / count
-            )
-            result[f"{bucket}_offset_abs_error_mean"] = (
-                totals.get(f"{bucket}_offset_error_sum", 0.0) / count
+            if f"{bucket}_top1_sum" in totals:
+                result[f"{bucket}_top1_accuracy"] = (
+                    totals.get(f"{bucket}_top1_sum", 0.0) / count
+                )
+            if f"{bucket}_offset_error_sum" in totals:
+                result[f"{bucket}_offset_abs_error_mean"] = (
+                    totals.get(f"{bucket}_offset_error_sum", 0.0) / count
+                )
+            if f"{bucket}_accuracy_sum" in totals:
+                result[f"{bucket}_pair_accuracy"] = (
+                    totals.get(f"{bucket}_accuracy_sum", 0.0) / count
+                )
+            if f"{bucket}_margin_sum" in totals:
+                result[f"{bucket}_margin_mean"] = (
+                    totals.get(f"{bucket}_margin_sum", 0.0) / count
+                )
+    for bucket in ("near_offset", "far_offset"):
+        count = totals.get(f"{bucket}_count", 0.0)
+        result[f"{bucket}_count"] = count
+        if count > 0 and f"{bucket}_accuracy_sum" in totals:
+            result[f"{bucket}_accuracy"] = (
+                totals.get(f"{bucket}_accuracy_sum", 0.0) / count
             )
     result["num_samples"] = seen
     return result
@@ -520,13 +537,19 @@ def main():
                     top1 = float(
                         eval_metrics.get(
                             "offset_top1_accuracy",
-                            eval_metrics.get("top1_teacher_match", float("-inf")),
+                            eval_metrics.get(
+                                "pair_accuracy",
+                                eval_metrics.get("top1_teacher_match", float("-inf")),
+                            ),
                         )
                     )
                     margin = float(
                         eval_metrics.get(
                             "margin_pos_best_neg_mean",
-                            eval_metrics.get("reward_gap_mean", float("-inf")),
+                            eval_metrics.get(
+                                "margin_mean",
+                                eval_metrics.get("reward_gap_mean", float("-inf")),
+                            ),
                         )
                     )
                     if val_loss < best_val_loss:

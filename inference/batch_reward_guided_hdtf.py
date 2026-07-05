@@ -141,7 +141,7 @@ def _load_rows(
         dataset_type = str(dataset_kwargs.pop("type", "")).lower()
         if (
             str(reward_config.get("objective", "")).lower() == "sync_reward_v2"
-            or dataset_type == "sync_context"
+            or dataset_type in {"sync_context", "sync_bt_pair"}
         ):
             allowed = {field.name for field in fields(HDTFSyncV2DatasetConfig)}
             dataset_cfg = HDTFSyncV2DatasetConfig(
@@ -447,7 +447,12 @@ def _generate_one(
         audio_tensor = net.audioproj(audio_tensor)
 
         chunk_reward_model = (
-            reward_model if abs(scale) > 1.0e-12 else None
+            reward_model
+            if (
+                abs(scale) > 1.0e-12
+                or abs(float(guidance_config.lookahead_scale)) > 1.0e-12
+            )
+            else None
         )
         reward_audio_context = None
         reward_audio_valid_mask = None
@@ -582,12 +587,16 @@ def _generate_one(
     del tensor_result, video_tensor
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    lookahead_steps = sum(1 for item in reward_logs if item.get("mode") == "lookahead")
+    low_noise_steps = sum(1 for item in reward_logs if item.get("mode") != "lookahead")
     return {
         "status": "completed",
         "output_path": str(output_path),
         "valid_frames": int(valid_frames),
         "chunks": int(times),
         "reward_steps": int(len(reward_logs)),
+        "lookahead_reward_steps": int(lookahead_steps),
+        "low_noise_reward_steps": int(low_noise_steps),
         "captured_latents": int(len(captured_latent_records)),
     }
 
@@ -609,6 +618,14 @@ def main() -> None:
     parser.add_argument("--reward-guidance-every-n", type=int, default=1)
     parser.add_argument("--reward-guidance-max-delta-rms", type=float, default=0.03)
     parser.add_argument("--no-reward-guidance-log-score-after", action="store_true")
+    parser.add_argument("--reward-lookahead-scale", type=float, default=0.0)
+    parser.add_argument("--reward-lookahead-start-t", type=int, default=999)
+    parser.add_argument("--reward-lookahead-end-t", type=int, default=201)
+    parser.add_argument("--reward-lookahead-every-n", type=int, default=4)
+    parser.add_argument("--reward-lookahead-probe-t", type=int, default=74)
+    parser.add_argument("--reward-lookahead-max-delta-rms", type=float, default=0.01)
+    parser.add_argument("--no-reward-lookahead-recompute-noise-pred", action="store_true")
+    parser.add_argument("--reward-lookahead-apply-to-zero-scale", action="store_true")
     parser.add_argument("--generation-face-emb-alpha", type=float, default=1.0)
     parser.add_argument("--reward-face-emb-alpha", type=float, default=1.0)
     parser.add_argument("--capture-latent-timesteps", default="")
@@ -663,7 +680,14 @@ def main() -> None:
 
     scheduler, net, pipeline = _build_hallo2_runtime(config, device, weight_dtype)
     reward_model = None
-    if any(abs(scale) > 1.0e-12 for scale in scales):
+    if any(
+        abs(scale) > 1.0e-12
+        or (
+            bool(args.reward_lookahead_apply_to_zero_scale)
+            and abs(float(args.reward_lookahead_scale)) > 1.0e-12
+        )
+        for scale in scales
+    ):
         reward_model = _build_reward_model(args.reward_checkpoint, net, pipeline, scheduler, device)
 
     audio_processor = None
@@ -711,6 +735,18 @@ def main() -> None:
             else float(args.reward_face_emb_alpha)
         ),
         "capture_latent_timesteps": capture_latent_timesteps,
+        "reward_lookahead_scale": float(args.reward_lookahead_scale),
+        "reward_lookahead_start_t": int(args.reward_lookahead_start_t),
+        "reward_lookahead_end_t": int(args.reward_lookahead_end_t),
+        "reward_lookahead_every_n": int(args.reward_lookahead_every_n),
+        "reward_lookahead_probe_t": int(args.reward_lookahead_probe_t),
+        "reward_lookahead_max_delta_rms": float(args.reward_lookahead_max_delta_rms),
+        "reward_lookahead_recompute_noise_pred": not bool(
+            args.no_reward_lookahead_recompute_noise_pred
+        ),
+        "reward_lookahead_apply_to_zero_scale": bool(
+            args.reward_lookahead_apply_to_zero_scale
+        ),
         "recompute_audio": bool(args.recompute_audio),
         "audio_key": audio_key,
     }
@@ -751,6 +787,14 @@ def main() -> None:
             reward_log = run_dir / "reward_guidance_log.jsonl"
             metadata_path = run_dir / "metadata.json"
             seed = int(args.seed + sample_index if args.seed_per_clip else args.seed)
+            lookahead_scale = (
+                float(args.reward_lookahead_scale)
+                if (
+                    abs(scale) > 1.0e-12
+                    or bool(args.reward_lookahead_apply_to_zero_scale)
+                )
+                else 0.0
+            )
             guidance_config = RewardGuidanceConfig(
                 scale=float(scale),
                 start_t=int(
@@ -767,6 +811,15 @@ def main() -> None:
                 every_n=int(args.reward_guidance_every_n),
                 max_delta_rms=float(args.reward_guidance_max_delta_rms),
                 log_score_after=not bool(args.no_reward_guidance_log_score_after),
+                lookahead_scale=float(lookahead_scale),
+                lookahead_start_t=int(args.reward_lookahead_start_t),
+                lookahead_end_t=int(args.reward_lookahead_end_t),
+                lookahead_every_n=int(args.reward_lookahead_every_n),
+                lookahead_probe_t=int(args.reward_lookahead_probe_t),
+                lookahead_max_delta_rms=float(args.reward_lookahead_max_delta_rms),
+                lookahead_recompute_noise_pred=not bool(
+                    args.no_reward_lookahead_recompute_noise_pred
+                ),
             )
             run_meta = {
                 "time": _now(),
@@ -783,6 +836,8 @@ def main() -> None:
                     if args.reward_face_emb_alpha is None
                     else float(args.reward_face_emb_alpha)
                 ),
+                "reward_lookahead_scale": float(lookahead_scale),
+                "reward_lookahead_probe_t": int(args.reward_lookahead_probe_t),
                 "output_path": str(output_video),
             }
             try:

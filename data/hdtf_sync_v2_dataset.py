@@ -14,7 +14,7 @@ class HDTFSyncV2DatasetConfig(HDTFSyncPairDatasetConfig):
 
 
 class HDTFSyncV2Dataset(HDTFSyncPairDataset):
-    """Aligned video with a single, full audio context for offset correlation."""
+    """Aligned video with one randomly shifted same-clip audio negative."""
 
     def _choose_start(self, length: int) -> int:
         margin = int(self.cfg.audio_margin) + int(self.max_abs_offset)
@@ -27,20 +27,11 @@ class HDTFSyncV2Dataset(HDTFSyncPairDataset):
             )
         return self.rng.randint(min_start, max_start)
 
-    def _slice_audio_context(self, audio_emb: torch.Tensor, start_idx: int):
-        context_start = start_idx - int(self.max_abs_offset)
-        context_length = int(self.cfg.n_sample_frames) + 2 * int(self.max_abs_offset)
-        centers = torch.arange(context_start, context_start + context_length)
-        local_offsets = (
-            torch.arange(2 * int(self.cfg.audio_margin) + 1) - int(self.cfg.audio_margin)
-        )
-        indices = centers.unsqueeze(1) + local_offsets.unsqueeze(0)
-        valid_mask = (centers >= 0) & (centers < int(audio_emb.shape[0]))
-        sample_valid = (indices >= 0) & (indices < int(audio_emb.shape[0]))
-        clamped = indices.clamp(0, int(audio_emb.shape[0]) - 1).long()
-        audio_context = audio_emb[clamped]
-        audio_context = audio_context * sample_valid[..., None, None].to(audio_context.dtype)
-        return audio_context, valid_mask
+    def _sample_negative_offset(self) -> int:
+        choices = [offset for offset in self.offsets if int(offset) != 0]
+        if not choices:
+            raise ValueError("sync v2 requires at least one non-zero offset")
+        return int(self.rng.choice(choices))
 
     def __getitem__(self, index: int) -> dict:
         row = self.rows[index]
@@ -49,8 +40,10 @@ class HDTFSyncV2Dataset(HDTFSyncPairDataset):
         length = max(1, min(len(reader), int(audio_emb.shape[0])))
         start_idx = self._choose_start(length)
 
-        audio_tensor_context, audio_valid_mask = self._slice_audio_context(
-            audio_emb, start_idx
+        negative_offset = self._sample_negative_offset()
+        audio_tensor_pos = self._slice_audio_tensor(audio_emb, start_idx)
+        audio_tensor_neg = self._slice_audio_tensor(
+            audio_emb, start_idx + negative_offset
         )
         pixel_values_vid, video_length = self._read_video_segment(
             row, start_idx, reader=reader
@@ -58,15 +51,19 @@ class HDTFSyncV2Dataset(HDTFSyncPairDataset):
 
         item = {
             "pixel_values_vid": pixel_values_vid,
-            "audio_tensor_context": audio_tensor_context,
-            "audio_valid_mask": audio_valid_mask,
+            "audio_tensor_pos": audio_tensor_pos,
+            "audio_tensor_neg": audio_tensor_neg,
+            "audio_valid_mask_pos": torch.ones(
+                int(self.cfg.n_sample_frames), dtype=torch.bool
+            ),
+            "audio_valid_mask_neg": torch.ones(
+                int(self.cfg.n_sample_frames), dtype=torch.bool
+            ),
             "video_valid_mask": torch.ones(
                 int(self.cfg.n_sample_frames), dtype=torch.bool
             ),
             "offsets": torch.tensor(self.offsets, dtype=torch.long),
-            "target_offset_index": torch.tensor(
-                self.offsets.index(0), dtype=torch.long
-            ),
+            "negative_offset": torch.tensor(negative_offset, dtype=torch.long),
             "pixel_values_ref_img": self._load_ref_image_tensor(row),
             "face_emb": _to_float_tensor(
                 torch.load(row["face_emb_path"], map_location="cpu")
@@ -84,11 +81,13 @@ class HDTFSyncV2Dataset(HDTFSyncPairDataset):
     def collate_fn(batch: List[dict]) -> dict:
         tensor_keys = [
             "pixel_values_vid",
-            "audio_tensor_context",
-            "audio_valid_mask",
+            "audio_tensor_pos",
+            "audio_tensor_neg",
+            "audio_valid_mask_pos",
+            "audio_valid_mask_neg",
             "video_valid_mask",
             "offsets",
-            "target_offset_index",
+            "negative_offset",
             "pixel_values_ref_img",
             "face_emb",
             "pixel_values_mask",

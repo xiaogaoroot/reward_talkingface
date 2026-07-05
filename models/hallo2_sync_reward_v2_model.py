@@ -433,82 +433,122 @@ class Hallo2SyncRewardV2Model(Hallo2LRMRewardModel):
             dtype=next(self.audio_projection.parameters()).dtype,
         )
         value = self.audio_projection(pooled)
-        value = value * audio_valid_mask.unsqueeze(-1).to(value.dtype)
+        audio_valid_mask = audio_valid_mask.to(device=value.device)
+        value = value * audio_valid_mask.unsqueeze(-1).to(dtype=value.dtype)
         value = self.audio_temporal(value, audio_valid_mask)
         return F.normalize(value.float(), dim=-1)
 
-    def correlate_features(
+    def _alignment_score(
         self,
         visual_feature: torch.Tensor,
         audio_feature: torch.Tensor,
+        video_valid_mask: torch.Tensor,
+        audio_valid_mask: torch.Tensor,
+    ) -> dict:
+        if visual_feature.shape[:2] != audio_feature.shape[:2]:
+            raise ValueError(
+                "visual/audio temporal feature mismatch: "
+                f"{tuple(visual_feature.shape)} vs {tuple(audio_feature.shape)}"
+            )
+        pair_mask = video_valid_mask.bool() & audio_valid_mask.bool()
+        similarity = (visual_feature * audio_feature).sum(dim=-1)
+        count = pair_mask.sum(dim=-1)
+        score = (
+            similarity * pair_mask.to(similarity.dtype)
+        ).sum(dim=-1) / count.clamp_min(1).to(similarity.dtype)
+        return {
+            "score": score,
+            "valid_pair_count": count,
+            "frame_similarity": similarity,
+        }
+
+    def _aligned_audio_from_context(
+        self,
+        audio_context: torch.Tensor,
+        audio_valid_mask: torch.Tensor,
+        frames: int,
+    ):
+        context_length = int(audio_context.shape[1])
+        full_context_length = int(frames) + 2 * int(self.max_abs_offset)
+        if context_length == full_context_length:
+            start = int(self.max_abs_offset)
+        elif context_length == int(frames):
+            start = 0
+        else:
+            raise ValueError(
+                "sync v2 audio must be aligned clip audio or full reward context: "
+                f"frames={frames}, audio_length={context_length}, "
+                f"expected one of {frames} or {full_context_length}"
+            )
+        end = start + int(frames)
+        return audio_context[:, start:end], audio_valid_mask[:, start:end]
+
+    def _score_prepared_audio(
+        self,
+        *,
+        visual_feature: torch.Tensor,
+        audio_tensor: torch.Tensor,
         audio_valid_mask: torch.Tensor,
         video_valid_mask: torch.Tensor,
     ) -> dict:
-        batch_size, frames, _ = visual_feature.shape
-        context_length = audio_feature.shape[1]
-        expected = frames + 2 * self.max_abs_offset
-        if context_length != expected:
-            raise ValueError(
-                f"sync v2 requires audio context length {expected}, got {context_length}"
-            )
+        audio_feature = self.audio_features(audio_tensor, audio_valid_mask)
+        score = self._alignment_score(
+            visual_feature, audio_feature, video_valid_mask, audio_valid_mask
+        )
+        score["audio_feature"] = audio_feature
+        return score
 
-        curves = []
-        pair_counts = []
-        valid_offsets = []
-        for offset in self.offsets:
-            indices = (
-                self.max_abs_offset
-                + torch.arange(frames, device=visual_feature.device)
-                + int(offset)
-            )
-            selected_audio = audio_feature[:, indices]
-            pair_mask = (
-                video_valid_mask.bool()
-                & audio_valid_mask[:, indices].bool()
-            )
-            similarity = (visual_feature * selected_audio).sum(dim=-1)
-            count = pair_mask.sum(dim=-1)
-            score = (
-                similarity * pair_mask.to(similarity.dtype)
-            ).sum(dim=-1) / count.clamp_min(1).to(similarity.dtype)
-            curves.append(score)
-            pair_counts.append(count)
-            valid_offsets.append(count >= int(self.cfg.min_valid_pairs))
-
-        correlation_curve = torch.stack(curves, dim=-1)
-        valid_pair_count = torch.stack(pair_counts, dim=-1)
-        valid_offset_mask = torch.stack(valid_offsets, dim=-1)
-        if not valid_offset_mask[:, self.aligned_offset_index].all():
-            raise ValueError("Aligned offset does not contain enough valid pairs")
-        local_similarity = torch.einsum(
-            "btd,bld->btl", visual_feature, audio_feature
+    def pair_scores_from_prepared_condition(
+        self,
+        *,
+        noisy_latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        mask_cond_fea: torch.Tensor,
+        face_mask,
+        lip_mask,
+        audio_tensor_pos: torch.Tensor,
+        audio_tensor_neg: torch.Tensor,
+        audio_valid_mask_pos: torch.Tensor,
+        audio_valid_mask_neg: torch.Tensor,
+        video_valid_mask: torch.Tensor,
+        enable_grad: bool = False,
+    ) -> dict:
+        visual_feature = self.visual_features_from_prepared_condition(
+            noisy_latents=noisy_latents,
+            timesteps=timesteps,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            face_mask=face_mask,
+            lip_mask=lip_mask,
+            video_valid_mask=video_valid_mask,
+            enable_grad=enable_grad,
+        )
+        pos = self._score_prepared_audio(
+            visual_feature=visual_feature,
+            audio_tensor=audio_tensor_pos,
+            audio_valid_mask=audio_valid_mask_pos,
+            video_valid_mask=video_valid_mask,
+        )
+        neg = self._score_prepared_audio(
+            visual_feature=visual_feature,
+            audio_tensor=audio_tensor_neg,
+            audio_valid_mask=audio_valid_mask_neg,
+            video_valid_mask=video_valid_mask,
         )
         return {
-            "correlation_curve": correlation_curve,
-            "valid_offset_mask": valid_offset_mask,
-            "valid_pair_count": valid_pair_count,
-            "local_similarity": local_similarity,
+            "score_pos": pos["score"],
+            "score_neg": neg["score"],
+            "margin": pos["score"] - neg["score"],
+            "reward": pos["score"],
+            "visual_feature": visual_feature,
+            "audio_feature_pos": pos["audio_feature"],
+            "audio_feature_neg": neg["audio_feature"],
+            "valid_pair_count_pos": pos["valid_pair_count"],
+            "valid_pair_count_neg": neg["valid_pair_count"],
+            "frame_similarity_pos": pos["frame_similarity"],
+            "frame_similarity_neg": neg["frame_similarity"],
         }
-
-    def relative_reward(
-        self,
-        correlation_curve: torch.Tensor,
-        valid_offset_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        aligned = correlation_curve[:, self.aligned_offset_index]
-        negative_mask = valid_offset_mask.clone()
-        negative_mask[:, self.aligned_offset_index] = False
-        if not negative_mask.any(dim=-1).all():
-            raise ValueError("No valid negative offsets for sync v2 reward")
-        temperature = max(float(self.cfg.negative_temperature), 1.0e-6)
-        values = (correlation_curve / temperature).masked_fill(
-            ~negative_mask, float("-inf")
-        )
-        count = negative_mask.sum(dim=-1).to(correlation_curve.dtype)
-        negative = temperature * (
-            torch.logsumexp(values, dim=-1) - count.log()
-        )
-        return aligned - negative
 
     def forward_from_prepared_condition(
         self,
@@ -524,6 +564,10 @@ class Hallo2SyncRewardV2Model(Hallo2LRMRewardModel):
         reward_video_valid_mask: torch.Tensor,
         enable_grad: bool = False,
     ) -> dict:
+        frames = noisy_latents.shape[2]
+        audio_tensor, audio_valid_mask = self._aligned_audio_from_context(
+            reward_audio_context, reward_audio_valid_mask, frames
+        )
         visual_feature = self.visual_features_from_prepared_condition(
             noisy_latents=noisy_latents,
             timesteps=timesteps,
@@ -534,21 +578,20 @@ class Hallo2SyncRewardV2Model(Hallo2LRMRewardModel):
             video_valid_mask=reward_video_valid_mask,
             enable_grad=enable_grad,
         )
-        audio_feature = self.audio_features(
-            reward_audio_context, reward_audio_valid_mask
+        scored = self._score_prepared_audio(
+            visual_feature=visual_feature,
+            audio_tensor=audio_tensor,
+            audio_valid_mask=audio_valid_mask,
+            video_valid_mask=reward_video_valid_mask,
         )
-        output = self.correlate_features(
-            visual_feature,
-            audio_feature,
-            reward_audio_valid_mask,
-            reward_video_valid_mask,
-        )
-        output["visual_feature"] = visual_feature
-        output["audio_feature"] = audio_feature
-        output["reward"] = self.relative_reward(
-            output["correlation_curve"], output["valid_offset_mask"]
-        )
-        return output
+        return {
+            "reward": scored["score"],
+            "score_aligned": scored["score"],
+            "visual_feature": visual_feature,
+            "audio_feature": scored["audio_feature"],
+            "valid_pair_count": scored["valid_pair_count"],
+            "frame_similarity": scored["frame_similarity"],
+        }
 
     def forward_batch(
         self,
@@ -583,16 +626,18 @@ class Hallo2SyncRewardV2Model(Hallo2LRMRewardModel):
                 self._run_reference(
                     ref_image_latents, timesteps, encoder_hidden_states
                 )
-            return self.forward_from_prepared_condition(
+            return self.pair_scores_from_prepared_condition(
                 noisy_latents=noisy_latents,
                 timesteps=timesteps,
                 encoder_hidden_states=encoder_hidden_states,
                 mask_cond_fea=mask_cond_fea,
                 face_mask=face_mask,
                 lip_mask=lip_mask,
-                reward_audio_context=batch["audio_tensor_context"],
-                reward_audio_valid_mask=batch["audio_valid_mask"],
-                reward_video_valid_mask=batch["video_valid_mask"],
+                audio_tensor_pos=batch["audio_tensor_pos"],
+                audio_tensor_neg=batch["audio_tensor_neg"],
+                audio_valid_mask_pos=batch["audio_valid_mask_pos"],
+                audio_valid_mask_neg=batch["audio_valid_mask_neg"],
+                video_valid_mask=batch["video_valid_mask"],
                 enable_grad=enable_grad,
             )
         finally:
@@ -616,14 +661,22 @@ class Hallo2SyncRewardV2Model(Hallo2LRMRewardModel):
         reward_audio_valid_mask: torch.Tensor | None = None,
         reward_video_valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        del face_emb, audio_embedding, full_mask, motion_scale
-        if (
-            reward_audio_context is None
-            or reward_audio_valid_mask is None
-            or reward_video_valid_mask is None
-        ):
-            raise ValueError(
-                "sync_reward_v2 requires full reward audio context and valid masks"
+        del face_emb, full_mask, motion_scale
+        if reward_audio_context is None:
+            reward_audio_context = audio_embedding
+        frames = noisy_latents.shape[2]
+        if reward_audio_valid_mask is None:
+            reward_audio_valid_mask = torch.ones(
+                reward_audio_context.shape[:2],
+                device=reward_audio_context.device,
+                dtype=torch.bool,
+            )
+        if reward_video_valid_mask is None:
+            reward_video_valid_mask = torch.ones(
+                noisy_latents.shape[0],
+                frames,
+                device=noisy_latents.device,
+                dtype=torch.bool,
             )
         output = self.forward_from_prepared_condition(
             noisy_latents=noisy_latents,

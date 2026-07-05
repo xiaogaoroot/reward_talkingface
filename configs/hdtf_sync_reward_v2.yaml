@@ -6,7 +6,7 @@ device: cuda
 weight_dtype: fp16
 
 dataset:
-  type: sync_context
+  type: sync_bt_pair
   manifest_path: hallo2/dataset/HDTF/metadata/hdtf_stage2.jsonl
   dataset_root: hallo2/dataset/HDTF
   img_size: [512, 512]
@@ -47,15 +47,9 @@ model:
 
 loss:
   type: sync_reward_v2
-  soft_offset_weight: 1.0
-  hard_negative_weight: 1.0
-  local_contrastive_weight: 0.5
-  noise_distribution_weight: 0.2
-  noise_visual_weight: 0.1
-  offset_temperature: 0.1
-  offset_target_sigma: 2.0
-  local_temperature: 0.07
-  hard_negative_margin: 0.05
+  pair_weight: 1.0
+  noise_consistency_weight: 0.05
+  pair_temperature: 0.1
 
 optimization:
   learning_rate: 1.0e-4
