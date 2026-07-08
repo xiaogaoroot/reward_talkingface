@@ -353,6 +353,7 @@ def _generate_one(
     net: nn.Module,
     pipeline: RewardGuidedFaceAnimatePipeline,
     reward_model,
+    sync_reward_model=None,
     condition: dict,
     row: dict,
     output_path: Path,
@@ -454,10 +455,23 @@ def _generate_one(
             )
             else None
         )
+        chunk_sync_reward_model = (
+            sync_reward_model
+            if (
+                abs(float(guidance_config.sync_scale)) > 1.0e-12
+                or abs(float(guidance_config.lookahead_sync_scale)) > 1.0e-12
+            )
+            else None
+        )
         reward_audio_context = None
         reward_audio_valid_mask = None
         reward_video_valid_mask = None
-        if getattr(chunk_reward_model, "reward_type", "") == "sync_reward_v2":
+        sync_context_model = None
+        for candidate_model in (chunk_sync_reward_model, chunk_reward_model):
+            if getattr(candidate_model, "reward_type", "") == "sync_reward_v2":
+                sync_context_model = candidate_model
+                break
+        if sync_context_model is not None:
             (
                 reward_audio_context,
                 reward_audio_valid_mask,
@@ -467,12 +481,15 @@ def _generate_one(
                 chunk_start=chunk_start,
                 clip_length=clip_length,
                 valid_audio_length=audio_length,
-                max_abs_offset=chunk_reward_model.max_abs_offset,
+                max_abs_offset=sync_context_model.max_abs_offset,
             )
             if int(reward_video_valid_mask.sum()) < int(
-                chunk_reward_model.cfg.min_valid_pairs
+                sync_context_model.cfg.min_valid_pairs
             ):
-                chunk_reward_model = None
+                if chunk_reward_model is sync_context_model:
+                    chunk_reward_model = None
+                if chunk_sync_reward_model is sync_context_model:
+                    chunk_sync_reward_model = None
             else:
                 reward_audio_context = reward_audio_context.to(
                     device=net.audioproj.device, dtype=net.audioproj.dtype
@@ -501,6 +518,7 @@ def _generate_one(
             generator=generator,
             motion_scale=motion_scale,
             reward_model=chunk_reward_model,
+            sync_reward_model=chunk_sync_reward_model,
             reward_guidance_config=guidance_config,
             reward_audio_context=reward_audio_context,
             reward_audio_valid_mask=reward_audio_valid_mask,
@@ -606,6 +624,7 @@ def main() -> None:
     parser.add_argument("--config", default="configs/inference/long.yaml")
     parser.add_argument("--reward-config", default="hallo2_lrm_reward/configs/hdtf_identity_reward_v1_heldout.yaml")
     parser.add_argument("--reward-checkpoint", default="hallo2_lrm_reward/outputs/hdtf_identity_reward_v1_heldout/final")
+    parser.add_argument("--sync-reward-checkpoint", default="")
     parser.add_argument("--output-root", default="hallo2_lrm_reward/outputs/hdtf_100clips_reward_guidance")
     parser.add_argument("--identity-split", default="val")
     parser.add_argument("--start-index", type=int, default=0)
@@ -618,7 +637,12 @@ def main() -> None:
     parser.add_argument("--reward-guidance-every-n", type=int, default=1)
     parser.add_argument("--reward-guidance-max-delta-rms", type=float, default=0.03)
     parser.add_argument("--no-reward-guidance-log-score-after", action="store_true")
+    parser.add_argument("--sync-reward-scale", type=float, default=0.0)
+    parser.add_argument("--sync-reward-apply-to-zero-scale", action="store_true")
+    parser.add_argument("--reward-gradient-fusion", choices=["sum", "pcgrad"], default="sum")
+    parser.add_argument("--reward-pcgrad-eps", type=float, default=1.0e-8)
     parser.add_argument("--reward-lookahead-scale", type=float, default=0.0)
+    parser.add_argument("--reward-lookahead-sync-scale", type=float, default=0.0)
     parser.add_argument("--reward-lookahead-start-t", type=int, default=999)
     parser.add_argument("--reward-lookahead-end-t", type=int, default=201)
     parser.add_argument("--reward-lookahead-every-n", type=int, default=4)
@@ -689,6 +713,28 @@ def main() -> None:
         for scale in scales
     ):
         reward_model = _build_reward_model(args.reward_checkpoint, net, pipeline, scheduler, device)
+    sync_reward_model = None
+    has_sync_guidance = any(
+        (
+            abs(scale) > 1.0e-12
+            or bool(args.sync_reward_apply_to_zero_scale)
+        )
+        and (
+            abs(float(args.sync_reward_scale)) > 1.0e-12
+            or abs(float(args.reward_lookahead_sync_scale)) > 1.0e-12
+        )
+        for scale in scales
+    )
+    if has_sync_guidance:
+        if not str(args.sync_reward_checkpoint).strip():
+            raise ValueError("--sync-reward-checkpoint is required when sync reward guidance is enabled")
+        sync_reward_model = _build_reward_model(
+            args.sync_reward_checkpoint,
+            net,
+            pipeline,
+            scheduler,
+            device,
+        )
 
     audio_processor = None
     if args.recompute_audio:
@@ -721,6 +767,11 @@ def main() -> None:
         "config": str(config_path),
         "reward_config": str(reward_config_path),
         "reward_checkpoint": str(_resolve_existing_or_repo(args.reward_checkpoint)),
+        "sync_reward_checkpoint": (
+            str(_resolve_existing_or_repo(args.sync_reward_checkpoint))
+            if str(args.sync_reward_checkpoint).strip()
+            else ""
+        ),
         "output_root": str(output_root),
         "identity_split": args.identity_split,
         "start_index": int(args.start_index),
@@ -735,7 +786,12 @@ def main() -> None:
             else float(args.reward_face_emb_alpha)
         ),
         "capture_latent_timesteps": capture_latent_timesteps,
+        "sync_reward_scale": float(args.sync_reward_scale),
+        "sync_reward_apply_to_zero_scale": bool(args.sync_reward_apply_to_zero_scale),
+        "reward_gradient_fusion": str(args.reward_gradient_fusion),
+        "reward_pcgrad_eps": float(args.reward_pcgrad_eps),
         "reward_lookahead_scale": float(args.reward_lookahead_scale),
+        "reward_lookahead_sync_scale": float(args.reward_lookahead_sync_scale),
         "reward_lookahead_start_t": int(args.reward_lookahead_start_t),
         "reward_lookahead_end_t": int(args.reward_lookahead_end_t),
         "reward_lookahead_every_n": int(args.reward_lookahead_every_n),
@@ -795,15 +851,35 @@ def main() -> None:
                 )
                 else 0.0
             )
+            sync_scale = (
+                float(args.sync_reward_scale)
+                if (
+                    abs(scale) > 1.0e-12
+                    or bool(args.sync_reward_apply_to_zero_scale)
+                )
+                else 0.0
+            )
+            lookahead_sync_scale = (
+                float(args.reward_lookahead_sync_scale)
+                if (
+                    abs(scale) > 1.0e-12
+                    or bool(args.sync_reward_apply_to_zero_scale)
+                )
+                else 0.0
+            )
             guidance_config = RewardGuidanceConfig(
                 scale=float(scale),
+                sync_scale=float(sync_scale),
                 start_t=int(
                     args.reward_guidance_start_t
                     if args.reward_guidance_start_t is not None
                     else (
                         80
-                        if getattr(reward_model, "reward_type", "")
-                        == "sync_reward_v2"
+                        if any(
+                            getattr(model, "reward_type", "") == "sync_reward_v2"
+                            for model in (reward_model, sync_reward_model)
+                            if model is not None
+                        )
                         else 200
                     )
                 ),
@@ -812,6 +888,7 @@ def main() -> None:
                 max_delta_rms=float(args.reward_guidance_max_delta_rms),
                 log_score_after=not bool(args.no_reward_guidance_log_score_after),
                 lookahead_scale=float(lookahead_scale),
+                lookahead_sync_scale=float(lookahead_sync_scale),
                 lookahead_start_t=int(args.reward_lookahead_start_t),
                 lookahead_end_t=int(args.reward_lookahead_end_t),
                 lookahead_every_n=int(args.reward_lookahead_every_n),
@@ -820,6 +897,8 @@ def main() -> None:
                 lookahead_recompute_noise_pred=not bool(
                     args.no_reward_lookahead_recompute_noise_pred
                 ),
+                gradient_fusion=str(args.reward_gradient_fusion),
+                pcgrad_eps=float(args.reward_pcgrad_eps),
             )
             run_meta = {
                 "time": _now(),
@@ -836,7 +915,10 @@ def main() -> None:
                     if args.reward_face_emb_alpha is None
                     else float(args.reward_face_emb_alpha)
                 ),
+                "sync_reward_scale": float(sync_scale),
+                "reward_gradient_fusion": str(args.reward_gradient_fusion),
                 "reward_lookahead_scale": float(lookahead_scale),
+                "reward_lookahead_sync_scale": float(lookahead_sync_scale),
                 "reward_lookahead_probe_t": int(args.reward_lookahead_probe_t),
                 "output_path": str(output_video),
             }
@@ -846,6 +928,7 @@ def main() -> None:
                     net=net,
                     pipeline=pipeline,
                     reward_model=reward_model,
+                    sync_reward_model=sync_reward_model,
                     condition=condition,
                     row=row,
                     output_path=output_video,

@@ -19,18 +19,22 @@ from hallo.models.mutual_self_attention import ReferenceAttentionControl
 @dataclass
 class RewardGuidanceConfig:
     scale: float = 0.01
+    sync_scale: float = 0.0
     start_t: int = 200
     end_t: int = 1
     every_n: int = 1
     max_delta_rms: float = 0.03
     log_score_after: bool = True
     lookahead_scale: float = 0.0
+    lookahead_sync_scale: float = 0.0
     lookahead_start_t: int = 999
     lookahead_end_t: int = 201
     lookahead_every_n: int = 4
     lookahead_probe_t: int = 74
     lookahead_max_delta_rms: float = 0.01
     lookahead_recompute_noise_pred: bool = True
+    gradient_fusion: str = "sum"
+    pcgrad_eps: float = 1.0e-8
 
 
 @dataclass
@@ -54,7 +58,7 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         config: RewardGuidanceConfig,
     ) -> bool:
         timestep_value = int(timestep.detach().cpu().item())
-        if config.scale == 0 or config.every_n <= 0:
+        if (config.scale == 0 and config.sync_scale == 0) or config.every_n <= 0:
             return False
         if timestep_value < int(config.end_t) or timestep_value > int(config.start_t):
             return False
@@ -67,7 +71,10 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         config: RewardGuidanceConfig,
     ) -> bool:
         timestep_value = int(timestep.detach().cpu().item())
-        if config.lookahead_scale == 0 or config.lookahead_every_n <= 0:
+        if (
+            config.lookahead_scale == 0
+            and config.lookahead_sync_scale == 0
+        ) or config.lookahead_every_n <= 0:
             return False
         if (
             timestep_value < int(config.lookahead_end_t)
@@ -79,6 +86,116 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
     @staticmethod
     def _rms(x: torch.Tensor) -> torch.Tensor:
         return x.float().pow(2).mean(dim=tuple(range(1, x.ndim)), keepdim=True).sqrt()
+
+    @staticmethod
+    def _flat_dims(x: torch.Tensor):
+        return tuple(range(1, x.ndim))
+
+    def _sample_dot(self, left: torch.Tensor, right: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
+        return (left.float() * right.float()).sum(dim=self._flat_dims(left), keepdim=keepdim)
+
+    def _sample_cosine(self, left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+        dot = self._sample_dot(left, right)
+        left_norm = left.float().pow(2).sum(dim=self._flat_dims(left)).sqrt()
+        right_norm = right.float().pow(2).sum(dim=self._flat_dims(right)).sqrt()
+        return dot / (left_norm * right_norm).clamp_min(1.0e-8)
+
+    def _pcgrad_project_pair(
+        self,
+        grad_a: torch.Tensor,
+        grad_b: torch.Tensor,
+        *,
+        eps: float,
+    ):
+        dot = self._sample_dot(grad_a, grad_b, keepdim=True)
+        conflict = dot < 0
+        denom_a = grad_a.float().pow(2).sum(
+            dim=self._flat_dims(grad_a), keepdim=True
+        ).clamp_min(float(eps))
+        denom_b = grad_b.float().pow(2).sum(
+            dim=self._flat_dims(grad_b), keepdim=True
+        ).clamp_min(float(eps))
+        grad_a_projected = torch.where(
+            conflict,
+            grad_a - (dot / denom_b).to(dtype=grad_a.dtype) * grad_b,
+            grad_a,
+        )
+        grad_b_projected = torch.where(
+            conflict,
+            grad_b - (dot / denom_a).to(dtype=grad_b.dtype) * grad_a,
+            grad_b,
+        )
+        return grad_a_projected, grad_b_projected, conflict
+
+    def _fuse_reward_gradients(
+        self,
+        grad_items: List[Dict[str, object]],
+        reward_config: RewardGuidanceConfig,
+        *,
+        max_delta_rms: float,
+    ):
+        active_items = [
+            item for item in grad_items
+            if float(item["scale"]) != 0 and item["grad"] is not None
+        ]
+        if not active_items:
+            raise ValueError("No active reward gradients to fuse")
+
+        fusion = str(reward_config.gradient_fusion).lower()
+        if fusion not in {"sum", "pcgrad"}:
+            raise ValueError("gradient_fusion must be either 'sum' or 'pcgrad'")
+
+        projected_grads = [item["grad"] for item in active_items]
+        log: Dict[str, float] = {
+            "gradient_fusion": fusion,
+            "reward_count": float(len(active_items)),
+        }
+        if len(active_items) == 2:
+            grad_a, grad_b = projected_grads
+            cosine_before = self._sample_cosine(grad_a, grad_b)
+            dot_before = self._sample_dot(grad_a, grad_b)
+            log.update(
+                {
+                    "pcgrad_dot_before": float(dot_before.detach().mean().cpu()),
+                    "pcgrad_cosine_before": float(cosine_before.detach().mean().cpu()),
+                    "pcgrad_conflict_fraction": float((dot_before < 0).float().mean().detach().cpu()),
+                }
+            )
+            if fusion == "pcgrad":
+                grad_a, grad_b, _ = self._pcgrad_project_pair(
+                    grad_a,
+                    grad_b,
+                    eps=float(reward_config.pcgrad_eps),
+                )
+                projected_grads = [grad_a, grad_b]
+            cosine_after = self._sample_cosine(projected_grads[0], projected_grads[1])
+            dot_after = self._sample_dot(projected_grads[0], projected_grads[1])
+            log.update(
+                {
+                    "pcgrad_dot_after": float(dot_after.detach().mean().cpu()),
+                    "pcgrad_cosine_after": float(cosine_after.detach().mean().cpu()),
+                }
+            )
+
+        weighted = []
+        for item, grad in zip(active_items, projected_grads):
+            grad_rms = self._rms(grad).clamp_min(1.0e-8)
+            weighted.append(float(item["scale"]) * grad / grad_rms.to(dtype=grad.dtype))
+            log[f"{item['name']}_grad_rms"] = float(grad_rms.detach().mean().cpu())
+            log[f"{item['name']}_score_before"] = float(
+                item["score"].detach().mean().cpu()
+            )
+
+        delta = torch.stack(weighted, dim=0).sum(dim=0)
+        delta_rms = self._rms(delta).clamp_min(1.0e-8)
+        if float(max_delta_rms) > 0:
+            clip = torch.clamp(float(max_delta_rms) / delta_rms, max=1.0).to(
+                dtype=delta.dtype
+            )
+            delta = delta * clip
+            delta_rms = self._rms(delta)
+        log["delta_rms"] = float(delta_rms.detach().mean().cpu())
+        return delta, log, active_items
 
     def _predict_original_and_epsilon(
         self,
@@ -210,11 +327,67 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         )
         return score, None
 
+    def _reward_gradient_item(
+        self,
+        *,
+        name: str,
+        scale: float,
+        score_latents: torch.Tensor,
+        grad_source: torch.Tensor,
+        reward_model,
+        reward_timesteps: torch.Tensor,
+        do_classifier_free_guidance: bool,
+        face_emb: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        mask_cond_fea: torch.Tensor,
+        audio_embedding: torch.Tensor,
+        pixel_values_full_mask,
+        pixel_values_face_mask,
+        pixel_values_lip_mask,
+        motion_scale,
+        reward_audio_context=None,
+        reward_audio_valid_mask=None,
+        reward_video_valid_mask=None,
+        retain_graph: bool = False,
+    ) -> dict:
+        score, output = self._score_reward_latents(
+            reward_model=reward_model,
+            latents=score_latents,
+            reward_timesteps=reward_timesteps,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            face_emb=face_emb,
+            encoder_hidden_states=encoder_hidden_states,
+            mask_cond_fea=mask_cond_fea,
+            audio_embedding=audio_embedding,
+            pixel_values_full_mask=pixel_values_full_mask,
+            pixel_values_face_mask=pixel_values_face_mask,
+            pixel_values_lip_mask=pixel_values_lip_mask,
+            motion_scale=motion_scale,
+            reward_audio_context=reward_audio_context,
+            reward_audio_valid_mask=reward_audio_valid_mask,
+            reward_video_valid_mask=reward_video_valid_mask,
+            enable_grad=True,
+        )
+        grad = torch.autograd.grad(
+            score.sum(),
+            grad_source,
+            retain_graph=bool(retain_graph),
+        )[0]
+        return {
+            "name": name,
+            "scale": float(scale),
+            "grad": grad,
+            "score": score,
+            "output": output,
+            "model": reward_model,
+        }
+
     def _apply_reward_guidance(
         self,
         *,
         latents: torch.Tensor,
         reward_model,
+        sync_reward_model=None,
         reward_timestep: torch.Tensor,
         reward_config: RewardGuidanceConfig,
         do_classifier_free_guidance: bool,
@@ -236,46 +409,71 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
             device=latents_for_grad.device, dtype=torch.long
         )
 
-        is_sync_v2 = getattr(reward_model, "reward_type", "") == "sync_reward_v2"
-        score, output = self._score_reward_latents(
-            reward_model=reward_model,
-            latents=latents_for_grad,
-            reward_timesteps=reward_timesteps,
-            do_classifier_free_guidance=do_classifier_free_guidance,
-            face_emb=face_emb,
-            encoder_hidden_states=encoder_hidden_states,
-            mask_cond_fea=mask_cond_fea,
-            audio_embedding=audio_embedding,
-            pixel_values_full_mask=pixel_values_full_mask,
-            pixel_values_face_mask=pixel_values_face_mask,
-            pixel_values_lip_mask=pixel_values_lip_mask,
-            motion_scale=motion_scale,
-            reward_audio_context=reward_audio_context,
-            reward_audio_valid_mask=reward_audio_valid_mask,
-            reward_video_valid_mask=reward_video_valid_mask,
-            enable_grad=True,
-        )
-        grad = torch.autograd.grad(score.sum(), latents_for_grad, retain_graph=False)[0]
+        grad_items = []
+        if reward_model is not None and float(reward_config.scale) != 0:
+            grad_items.append(
+                self._reward_gradient_item(
+                    name="identity",
+                    scale=float(reward_config.scale),
+                    score_latents=latents_for_grad,
+                    grad_source=latents_for_grad,
+                    reward_model=reward_model,
+                    reward_timesteps=reward_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                )
+            )
+        if sync_reward_model is not None and float(reward_config.sync_scale) != 0:
+            grad_items.append(
+                self._reward_gradient_item(
+                    name="sync",
+                    scale=float(reward_config.sync_scale),
+                    score_latents=latents_for_grad,
+                    grad_source=latents_for_grad,
+                    reward_model=sync_reward_model,
+                    reward_timesteps=reward_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                )
+            )
 
-        grad_rms = self._rms(grad).clamp_min(1.0e-8)
-        delta = float(reward_config.scale) * grad / grad_rms.to(dtype=grad.dtype)
-        delta_rms = self._rms(delta).clamp_min(1.0e-8)
-        if float(reward_config.max_delta_rms) > 0:
-            clip = torch.clamp(
-                float(reward_config.max_delta_rms) / delta_rms,
-                max=1.0,
-            ).to(dtype=delta.dtype)
-            delta = delta * clip
-            delta_rms = self._rms(delta)
+        delta, fusion_log, active_items = self._fuse_reward_gradients(
+            grad_items,
+            reward_config,
+            max_delta_rms=float(reward_config.max_delta_rms),
+        )
 
         guided_latents = (latents_for_grad + delta).detach()
         log = {
             "mode": "low_noise",
             "timestep": float(reward_timestep.detach().cpu().item()),
-            "score_before": float(score.detach().mean().cpu()),
-            "grad_rms": float(grad_rms.detach().mean().cpu()),
-            "delta_rms": float(delta_rms.detach().mean().cpu()),
         }
+        log.update(fusion_log)
+        primary_item = active_items[0]
+        output = primary_item["output"]
+        primary_model = primary_item["model"]
+        is_sync_v2 = getattr(primary_model, "reward_type", "") == "sync_reward_v2"
+        log["score_before"] = float(primary_item["score"].detach().mean().cpu())
         if output is not None:
             if "correlation_curve" in output:
                 log["correlation_curve_before"] = (
@@ -292,24 +490,33 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
 
         if bool(reward_config.log_score_after):
             with torch.no_grad():
-                after_score, after_output = self._score_reward_latents(
-                    reward_model=reward_model,
-                    latents=guided_latents,
-                    reward_timesteps=reward_timesteps,
-                    do_classifier_free_guidance=do_classifier_free_guidance,
-                    face_emb=face_emb,
-                    encoder_hidden_states=encoder_hidden_states,
-                    mask_cond_fea=mask_cond_fea,
-                    audio_embedding=audio_embedding,
-                    pixel_values_full_mask=pixel_values_full_mask,
-                    pixel_values_face_mask=pixel_values_face_mask,
-                    pixel_values_lip_mask=pixel_values_lip_mask,
-                    motion_scale=motion_scale,
-                    reward_audio_context=reward_audio_context,
-                    reward_audio_valid_mask=reward_audio_valid_mask,
-                    reward_video_valid_mask=reward_video_valid_mask,
-                    enable_grad=False,
-                )
+                after_score = None
+                after_output = None
+                for item in active_items:
+                    item_after_score, item_after_output = self._score_reward_latents(
+                        reward_model=item["model"],
+                        latents=guided_latents,
+                        reward_timesteps=reward_timesteps,
+                        do_classifier_free_guidance=do_classifier_free_guidance,
+                        face_emb=face_emb,
+                        encoder_hidden_states=encoder_hidden_states,
+                        mask_cond_fea=mask_cond_fea,
+                        audio_embedding=audio_embedding,
+                        pixel_values_full_mask=pixel_values_full_mask,
+                        pixel_values_face_mask=pixel_values_face_mask,
+                        pixel_values_lip_mask=pixel_values_lip_mask,
+                        motion_scale=motion_scale,
+                        reward_audio_context=reward_audio_context,
+                        reward_audio_valid_mask=reward_audio_valid_mask,
+                        reward_video_valid_mask=reward_video_valid_mask,
+                        enable_grad=False,
+                    )
+                    log[f"{item['name']}_score_after"] = float(
+                        item_after_score.detach().mean().cpu()
+                    )
+                    if item is primary_item:
+                        after_score = item_after_score
+                        after_output = item_after_output
                 if is_sync_v2 and "correlation_curve" in after_output:
                     log["correlation_curve_after"] = (
                         after_output["correlation_curve"]
@@ -322,7 +529,8 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                     log["score_aligned_after"] = float(
                         after_output["score_aligned"].detach().mean().cpu()
                     )
-                log["score_after"] = float(after_score.detach().mean().cpu())
+                if after_score is not None:
+                    log["score_after"] = float(after_score.detach().mean().cpu())
 
         return guided_latents, log
 
@@ -333,6 +541,7 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         noise_pred: torch.Tensor,
         timestep: torch.Tensor,
         reward_model,
+        sync_reward_model=None,
         reward_config: RewardGuidanceConfig,
         do_classifier_free_guidance: bool,
         face_emb: torch.Tensor,
@@ -366,53 +575,79 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
             dtype=torch.long,
         )
 
-        is_sync_v2 = getattr(reward_model, "reward_type", "") == "sync_reward_v2"
-        score, output = self._score_reward_latents(
-            reward_model=reward_model,
-            latents=probe_latents,
-            reward_timesteps=probe_timesteps,
-            do_classifier_free_guidance=do_classifier_free_guidance,
-            face_emb=face_emb,
-            encoder_hidden_states=encoder_hidden_states,
-            mask_cond_fea=mask_cond_fea,
-            audio_embedding=audio_embedding,
-            pixel_values_full_mask=pixel_values_full_mask,
-            pixel_values_face_mask=pixel_values_face_mask,
-            pixel_values_lip_mask=pixel_values_lip_mask,
-            motion_scale=motion_scale,
-            reward_audio_context=reward_audio_context,
-            reward_audio_valid_mask=reward_audio_valid_mask,
-            reward_video_valid_mask=reward_video_valid_mask,
-            enable_grad=True,
+        grad_items = []
+        lookahead_has_sync = (
+            sync_reward_model is not None
+            and float(reward_config.lookahead_sync_scale) != 0
         )
-        grad = torch.autograd.grad(score.sum(), latents_for_grad, retain_graph=False)[0]
+        if reward_model is not None and float(reward_config.lookahead_scale) != 0:
+            grad_items.append(
+                self._reward_gradient_item(
+                    name="identity",
+                    scale=float(reward_config.lookahead_scale),
+                    score_latents=probe_latents,
+                    grad_source=latents_for_grad,
+                    reward_model=reward_model,
+                    reward_timesteps=probe_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                    retain_graph=lookahead_has_sync,
+                )
+            )
+        if sync_reward_model is not None and float(reward_config.lookahead_sync_scale) != 0:
+            grad_items.append(
+                self._reward_gradient_item(
+                    name="sync",
+                    scale=float(reward_config.lookahead_sync_scale),
+                    score_latents=probe_latents,
+                    grad_source=latents_for_grad,
+                    reward_model=sync_reward_model,
+                    reward_timesteps=probe_timesteps,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                    face_emb=face_emb,
+                    encoder_hidden_states=encoder_hidden_states,
+                    mask_cond_fea=mask_cond_fea,
+                    audio_embedding=audio_embedding,
+                    pixel_values_full_mask=pixel_values_full_mask,
+                    pixel_values_face_mask=pixel_values_face_mask,
+                    pixel_values_lip_mask=pixel_values_lip_mask,
+                    motion_scale=motion_scale,
+                    reward_audio_context=reward_audio_context,
+                    reward_audio_valid_mask=reward_audio_valid_mask,
+                    reward_video_valid_mask=reward_video_valid_mask,
+                )
+            )
 
-        grad_rms = self._rms(grad).clamp_min(1.0e-8)
-        delta = (
-            float(reward_config.lookahead_scale)
-            * grad
-            / grad_rms.to(dtype=grad.dtype)
+        delta, fusion_log, active_items = self._fuse_reward_gradients(
+            grad_items,
+            reward_config,
+            max_delta_rms=float(reward_config.lookahead_max_delta_rms),
         )
-        delta_rms = self._rms(delta).clamp_min(1.0e-8)
-        if float(reward_config.lookahead_max_delta_rms) > 0:
-            clip = torch.clamp(
-                float(reward_config.lookahead_max_delta_rms) / delta_rms,
-                max=1.0,
-            ).to(dtype=delta.dtype)
-            delta = delta * clip
-            delta_rms = self._rms(delta)
 
         guided_latents = (latents_for_grad + delta).detach()
+        primary_item = active_items[0]
+        output = primary_item["output"]
+        primary_model = primary_item["model"]
+        is_sync_v2 = getattr(primary_model, "reward_type", "") == "sync_reward_v2"
         log = {
             "mode": "lookahead",
             "timestep": float(timestep.detach().cpu().item()),
             "probe_timestep": float(probe_timestep_value),
-            "score_before": float(score.detach().mean().cpu()),
-            "grad_rms": float(grad_rms.detach().mean().cpu()),
-            "delta_rms": float(delta_rms.detach().mean().cpu()),
             "pred_x0_rms": float(self._rms(pred_original_sample).detach().mean().cpu()),
             "probe_latents_rms": float(self._rms(probe_latents).detach().mean().cpu()),
         }
+        log.update(fusion_log)
+        log["score_before"] = float(primary_item["score"].detach().mean().cpu())
         if output is not None:
             if "correlation_curve" in output:
                 log["correlation_curve_before"] = (
@@ -441,25 +676,35 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                     pred_epsilon=guided_pred_epsilon,
                     probe_timestep=probe_timestep_value,
                 )
-                after_score, after_output = self._score_reward_latents(
-                    reward_model=reward_model,
-                    latents=guided_probe_latents,
-                    reward_timesteps=probe_timesteps,
-                    do_classifier_free_guidance=do_classifier_free_guidance,
-                    face_emb=face_emb,
-                    encoder_hidden_states=encoder_hidden_states,
-                    mask_cond_fea=mask_cond_fea,
-                    audio_embedding=audio_embedding,
-                    pixel_values_full_mask=pixel_values_full_mask,
-                    pixel_values_face_mask=pixel_values_face_mask,
-                    pixel_values_lip_mask=pixel_values_lip_mask,
-                    motion_scale=motion_scale,
-                    reward_audio_context=reward_audio_context,
-                    reward_audio_valid_mask=reward_audio_valid_mask,
-                    reward_video_valid_mask=reward_video_valid_mask,
-                    enable_grad=False,
-                )
-                log["score_after"] = float(after_score.detach().mean().cpu())
+                after_score = None
+                after_output = None
+                for item in active_items:
+                    item_after_score, item_after_output = self._score_reward_latents(
+                        reward_model=item["model"],
+                        latents=guided_probe_latents,
+                        reward_timesteps=probe_timesteps,
+                        do_classifier_free_guidance=do_classifier_free_guidance,
+                        face_emb=face_emb,
+                        encoder_hidden_states=encoder_hidden_states,
+                        mask_cond_fea=mask_cond_fea,
+                        audio_embedding=audio_embedding,
+                        pixel_values_full_mask=pixel_values_full_mask,
+                        pixel_values_face_mask=pixel_values_face_mask,
+                        pixel_values_lip_mask=pixel_values_lip_mask,
+                        motion_scale=motion_scale,
+                        reward_audio_context=reward_audio_context,
+                        reward_audio_valid_mask=reward_audio_valid_mask,
+                        reward_video_valid_mask=reward_video_valid_mask,
+                        enable_grad=False,
+                    )
+                    log[f"{item['name']}_score_after"] = float(
+                        item_after_score.detach().mean().cpu()
+                    )
+                    if item is primary_item:
+                        after_score = item_after_score
+                        after_output = item_after_output
+                if after_score is not None:
+                    log["score_after"] = float(after_score.detach().mean().cpu())
                 if is_sync_v2 and "correlation_curve" in after_output:
                     log["correlation_curve_after"] = (
                         after_output["correlation_curve"]
@@ -498,6 +743,7 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         callback: Optional[Callable[[int, int, torch.FloatTensor], None]] = None,
         callback_steps: Optional[int] = 1,
         reward_model=None,
+        sync_reward_model=None,
         reward_guidance_config: Optional[RewardGuidanceConfig] = None,
         reward_audio_context: Optional[torch.Tensor] = None,
         reward_audio_valid_mask: Optional[torch.Tensor] = None,
@@ -516,15 +762,35 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
         reward_guidance_config = reward_guidance_config or RewardGuidanceConfig()
         reward_face_emb = face_emb if reward_face_emb is None else reward_face_emb
         use_reward_guidance = (
-            reward_model is not None
+            (reward_model is not None or sync_reward_model is not None)
             and (
                 float(reward_guidance_config.scale) != 0
+                or float(reward_guidance_config.sync_scale) != 0
                 or float(reward_guidance_config.lookahead_scale) != 0
+                or float(reward_guidance_config.lookahead_sync_scale) != 0
+            )
+        )
+        uses_sync_reward = (
+            (
+                reward_model is not None
+                and getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+                and (
+                    float(reward_guidance_config.scale) != 0
+                    or float(reward_guidance_config.lookahead_scale) != 0
+                )
+            )
+            or (
+                sync_reward_model is not None
+                and getattr(sync_reward_model, "reward_type", "") == "sync_reward_v2"
+                and (
+                    float(reward_guidance_config.sync_scale) != 0
+                    or float(reward_guidance_config.lookahead_sync_scale) != 0
+                )
             )
         )
         if (
             use_reward_guidance
-            and getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+            and uses_sync_reward
             and (
                 reward_audio_context is None
                 or reward_audio_valid_mask is None
@@ -708,6 +974,7 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                             noise_pred=noise_pred,
                             timestep=t,
                             reward_model=reward_model,
+                            sync_reward_model=sync_reward_model,
                             reward_config=reward_guidance_config,
                             do_classifier_free_guidance=do_classifier_free_guidance,
                             face_emb=reward_face_emb,
@@ -750,6 +1017,7 @@ class RewardGuidedFaceAnimatePipeline(FaceAnimatePipeline):
                         latents, reward_log = self._apply_reward_guidance(
                             latents=latents,
                             reward_model=reward_model,
+                            sync_reward_model=sync_reward_model,
                             reward_timestep=reward_timestep,
                             reward_config=reward_guidance_config,
                             do_classifier_free_guidance=do_classifier_free_guidance,

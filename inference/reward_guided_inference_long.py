@@ -336,13 +336,16 @@ def inference_process(args: argparse.Namespace):
 
     disable_reward_guidance = bool(config.get("disable_reward_guidance", False))
     reward_guidance_scale = float(config.get("reward_guidance_scale", 0.01))
+    sync_reward_scale = float(config.get("sync_reward_scale", 0.0))
     reward_lookahead_scale = float(config.get("reward_lookahead_scale", 0.0))
+    reward_lookahead_sync_scale = float(config.get("reward_lookahead_sync_scale", 0.0))
     reward_checkpoint = str(
         config.get(
             "reward_checkpoint",
             "hallo2_lrm_reward/outputs/hdtf_identity_reward_v1_heldout/final",
         )
     )
+    sync_reward_checkpoint = str(config.get("sync_reward_checkpoint", ""))
     reward_model = None
     if (
         not disable_reward_guidance
@@ -355,19 +358,39 @@ def inference_process(args: argparse.Namespace):
             val_noise_scheduler,
             device,
         )
+    sync_reward_model = None
+    if (
+        not disable_reward_guidance
+        and (sync_reward_scale != 0 or reward_lookahead_sync_scale != 0)
+    ):
+        if not sync_reward_checkpoint.strip():
+            raise ValueError("sync_reward_checkpoint is required when sync reward guidance is enabled")
+        sync_reward_model = _build_reward_model(
+            sync_reward_checkpoint,
+            net,
+            pipeline,
+            val_noise_scheduler,
+            device,
+        )
     default_reward_start_t = (
         80
-        if getattr(reward_model, "reward_type", "") == "sync_reward_v2"
+        if any(
+            getattr(model, "reward_type", "") == "sync_reward_v2"
+            for model in (reward_model, sync_reward_model)
+            if model is not None
+        )
         else 200
     )
     reward_guidance_config = RewardGuidanceConfig(
         scale=reward_guidance_scale,
+        sync_scale=sync_reward_scale,
         start_t=int(config.get("reward_guidance_start_t", default_reward_start_t)),
         end_t=int(config.get("reward_guidance_end_t", 1)),
         every_n=int(config.get("reward_guidance_every_n", 1)),
         max_delta_rms=float(config.get("reward_guidance_max_delta_rms", 0.03)),
         log_score_after=bool(config.get("reward_guidance_log_score_after", True)),
         lookahead_scale=reward_lookahead_scale,
+        lookahead_sync_scale=reward_lookahead_sync_scale,
         lookahead_start_t=int(config.get("reward_lookahead_start_t", 999)),
         lookahead_end_t=int(config.get("reward_lookahead_end_t", 201)),
         lookahead_every_n=int(config.get("reward_lookahead_every_n", 4)),
@@ -378,6 +401,8 @@ def inference_process(args: argparse.Namespace):
         lookahead_recompute_noise_pred=bool(
             config.get("reward_lookahead_recompute_noise_pred", True)
         ),
+        gradient_fusion=str(config.get("reward_gradient_fusion", "sum")),
+        pcgrad_eps=float(config.get("reward_pcgrad_eps", 1.0e-8)),
     )
 
     audio_emb = process_audio_emb(audio_emb)
@@ -439,10 +464,16 @@ def inference_process(args: argparse.Namespace):
         audio_tensor = net.audioproj(audio_tensor)
 
         chunk_reward_model = reward_model
+        chunk_sync_reward_model = sync_reward_model
         reward_audio_context = None
         reward_audio_valid_mask = None
         reward_video_valid_mask = None
-        if getattr(reward_model, "reward_type", "") == "sync_reward_v2":
+        sync_context_model = None
+        for candidate_model in (chunk_sync_reward_model, chunk_reward_model):
+            if getattr(candidate_model, "reward_type", "") == "sync_reward_v2":
+                sync_context_model = candidate_model
+                break
+        if sync_context_model is not None:
             (
                 reward_audio_context,
                 reward_audio_valid_mask,
@@ -452,10 +483,13 @@ def inference_process(args: argparse.Namespace):
                 chunk_start=chunk_start,
                 clip_length=clip_length,
                 valid_audio_length=total_audio_length,
-                max_abs_offset=reward_model.max_abs_offset,
+                max_abs_offset=sync_context_model.max_abs_offset,
             )
-            if int(reward_video_valid_mask.sum()) < int(reward_model.cfg.min_valid_pairs):
-                chunk_reward_model = None
+            if int(reward_video_valid_mask.sum()) < int(sync_context_model.cfg.min_valid_pairs):
+                if chunk_reward_model is sync_context_model:
+                    chunk_reward_model = None
+                if chunk_sync_reward_model is sync_context_model:
+                    chunk_sync_reward_model = None
             else:
                 reward_audio_context = reward_audio_context.to(
                     device=net.audioproj.device, dtype=net.audioproj.dtype
@@ -484,6 +518,7 @@ def inference_process(args: argparse.Namespace):
             generator=generator,
             motion_scale=motion_scale,
             reward_model=chunk_reward_model,
+            sync_reward_model=chunk_sync_reward_model,
             reward_guidance_config=reward_guidance_config,
             reward_audio_context=reward_audio_context,
             reward_audio_valid_mask=reward_audio_valid_mask,
@@ -570,13 +605,18 @@ def main():
     parser.add_argument("--latent_save_dir", type=str, required=False)
     parser.add_argument("--latent_prefix", type=str, required=False)
     parser.add_argument("--reward_checkpoint", type=str, required=False)
+    parser.add_argument("--sync_reward_checkpoint", type=str, required=False)
     parser.add_argument("--reward_guidance_scale", type=float, required=False)
+    parser.add_argument("--sync_reward_scale", type=float, required=False)
+    parser.add_argument("--reward_gradient_fusion", choices=["sum", "pcgrad"], required=False)
+    parser.add_argument("--reward_pcgrad_eps", type=float, required=False)
     parser.add_argument("--reward_guidance_start_t", type=int, required=False)
     parser.add_argument("--reward_guidance_end_t", type=int, required=False)
     parser.add_argument("--reward_guidance_every_n", type=int, required=False)
     parser.add_argument("--reward_guidance_max_delta_rms", type=float, required=False)
     parser.add_argument("--reward_guidance_log_score_after", action="store_true", default=None)
     parser.add_argument("--reward_lookahead_scale", type=float, required=False)
+    parser.add_argument("--reward_lookahead_sync_scale", type=float, required=False)
     parser.add_argument("--reward_lookahead_start_t", type=int, required=False)
     parser.add_argument("--reward_lookahead_end_t", type=int, required=False)
     parser.add_argument("--reward_lookahead_every_n", type=int, required=False)
